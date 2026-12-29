@@ -9,6 +9,7 @@ from omics_workflows.common.arguments import argument_parser
 # New built-in workflows register their entry module here; imports stay lazy.
 WORKFLOWS = {
     "assembly": ("omics_workflows.assembly.runner", "基因组组装与质量评估"),
+    "population": ("omics_workflows.population.runner", "群体结构、LDdecay 与受选择分析"),
 }
 
 

@@ -49,3 +49,9 @@ namespaces = false
     "examples/*/*.yaml",
     "examples/*/*.tsv",
 ]
+"omics_workflows.population" = [
+    "Snakefile",
+    "defaults.yaml",
+    "examples/*.yaml",
+    "scripts/*",
+]

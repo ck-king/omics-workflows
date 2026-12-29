@@ -1,0 +1,117 @@
+# 群体结构 + LDdecay + 受选择分析模块默认参数（随包发布）
+# 只放算法/软件默认值；输入 VCF、参考文件、分组表由项目配置显式提供，结果目录由 --run-dir 给出。
+
+# ---------------- 软件/环境路径 ----------------
+software:
+  conda_env: "public_py312"          # 主分析环境名（bcftools/plink2/vcftools/admixture/fastme/VCF2Dis 等）
+  micromamba: "micromamba"           # 激活命令（也可写绝对路径）
+  rscript: "/share/appspace_data/shared_groups/caas_zhengxm04_share_software/micromamba/envs/public_R433/bin/Rscript"
+  xpclr_python: "/share/appspace_data/shared_groups/caas_zhengxm04_share_software/micromamba/envs/xpclr_py/bin/python3"
+  xpclr_bin: "/share/appspace_data/shared_groups/caas_zhengxm04_share_software/micromamba/envs/xpclr_py/bin/xpclr"
+  phylip_bin: "/share/org/CAASZHENGXM/caas_zhengxm04/user_analysis/wangchuankai/soft/phylip-3.697/exe"
+
+# ---------------- 总开关 ----------------
+run:
+  structure: true
+  selection: true
+
+# ---------------- 群体结构 ----------------
+structure:
+  group_col: "Group"
+  pca_colors: ""
+  maf: auto                          # auto: 分组含 Wild → 0.01，否则 0.05；可写数值
+  geno: 0.2
+  dp_min: 3
+  dp_max: 80
+  ld_r2: "50 20 0.2"
+  pca_npcs: 20
+  tree:
+    nboot: 100
+  admixture:
+    k_min: 2
+    k_max: 10
+    jobs: 9
+    group_colors: ""
+    admix_colors: ""
+  ldecay_groups: null                # null/auto: 取结构分析 group 文件里的全部标签；也可写 "Cultivated,Wild"
+  lddecay:
+    maxdist_kb: 500
+    jobs: 2
+    colors: "#E59695,#7883B0"
+    min_pairs: 0
+  tree_admix:
+    group_file: null                 # 默认=结构分析 group 文件
+    group_col: "Group"
+    ks: "2,3,4"
+    group_colors: ""
+    admix_colors: ""
+
+# ---------------- 受选择分析（三方法: FST + Pi_ratio + XP-CLR，另加 GS 方法） ----------------
+selection:
+  group_col: "Group"
+  window: 20000
+  step: 5000
+  tajima_window: 20000
+  pi_metric: "Pi_ratio"              # Pi_ratio = PiB/PiA = pi_bb/pi_aa
+  merge_dist: 20000
+  include_groups: null               # null=全部分组；可写分组目录名列表
+  plot:
+    lab_size: 12
+    title_size: 15
+    axis_size: 10
+    palette: "#eb65a0,#22c2e4,#4abb6b,#f28d21"
+  xpclr:
+    jobs: 6
+    rrate: 4e-8
+    maxsnps: 250
+    ld: 0.95
+  gs:
+    enabled: true
+    window: 100000
+    step: 10000
+    flank: 1000
+    min_snp: 10
+    z: 2
+    trim_sd: 2
+    pi_ratio_tail_q: 0.975
+    pi_ratio_abs: -1
+    merge_gap: 0
+    threads: 4
+
+# ---------------- 每条 rule 的核数（超过 --cores 预算时会截断到预算值） ----------------
+cores:
+  prepare: 1
+  qc_vcf: 2
+  qc_plink: 16
+  prune_in: 16
+  prune_bed: 4
+  pca_calc: 16
+  pca_plot: 1
+  tree_vcf: 4
+  tree_boot: 16
+  tree_consense: 1
+  tree_fastme: 4
+  tree_nj: 1
+  admixture_prep: 1
+  admixture_run: 16
+  admixture_plot: 1
+  tree_admix_plot: 1
+  lddecay_calc: 1
+  lddecay_plot: 1
+  select_popid: 1
+  select_vcf: 2
+  select_pi_calc: 1
+  select_pi_plot: 1
+  select_fst_calc: 1
+  select_fst_plot: 1
+  select_rod_calc: 1
+  select_rod_plot: 1
+  select_fst_pi_sweep: 1
+  select_xpclr_calc: 8
+  select_xpclr_plot: 1
+  select_tajimad_calc: 1
+  select_tajimad_plot: 1
+  select_candidate: 1
+  select_gs: 4
+  run_params: 1
+  report: 1

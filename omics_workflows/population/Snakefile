@@ -1,0 +1,863 @@
+#!/usr/bin/env python3
+# ============================================================
+# Snakefile — 群体结构 + LDdecay + 受选择分析（omics-workflows population 模块）
+#   所有步骤实际命令直接写在各 rule 内；绘图/统计脚本位于本模块 scripts/。
+#   配置由 runner 合并 defaults.yaml 与项目配置后写入 <run_dir>/config/plan.json，
+#   经 snakemake --configfile 注入；结果目录取 plan["outdir"]（= --run-dir）。
+#   用法：omics-workflows population --config ... --run-dir ... --cores ... --mem-mb ...
+# ============================================================
+
+import os
+import re
+import shlex
+
+# ---------------- 软件/环境（来自 config.yaml -> software） ----------------
+SW = config.get("software", {}) or {}
+CONDA_ENV = str(SW.get("conda_env", "public_py312"))
+MICROMAMBA = str(SW.get("micromamba", "micromamba"))
+RSCRIPT = str(SW.get("rscript", "/share/appspace_data/shared_groups/caas_zhengxm04_share_software/micromamba/envs/public_R433/bin/Rscript"))
+XPCLR_PY = str(SW.get("xpclr_python", "/share/appspace_data/shared_groups/caas_zhengxm04_share_software/micromamba/envs/xpclr_py/bin/python3"))
+XPCLR_BIN = str(SW.get("xpclr_bin", "/share/appspace_data/shared_groups/caas_zhengxm04_share_software/micromamba/envs/xpclr_py/bin/xpclr"))
+PHYLIP_BIN = str(SW.get("phylip_bin", "/share/org/CAASZHENGXM/caas_zhengxm04/user_analysis/wangchuankai/soft/phylip-3.697/exe"))
+
+shell.executable("/bin/bash")
+shell.prefix(
+    "source ~/.bashrc >/dev/null 2>&1; "
+    f"{shlex.quote(MICROMAMBA)} activate {shlex.quote(CONDA_ENV)} 2>/dev/null; "
+    f"export PATH={shlex.quote(PHYLIP_BIN)}:$PATH; "
+    f"export SOP_CONDA_ENV={shlex.quote(CONDA_ENV)} SOP_MICROMAMBA={shlex.quote(MICROMAMBA)} "
+    f"SOP_RSCRIPT={shlex.quote(RSCRIPT)} SOP_XPCLR_PY={shlex.quote(XPCLR_PY)} "
+    f"SOP_XPCLR_BIN={shlex.quote(XPCLR_BIN)} SOP_PHYLIP_BIN={shlex.quote(PHYLIP_BIN)}; "
+    "set -euo pipefail; "
+)
+
+WF_DIR = os.path.abspath(workflow.basedir)
+SCRIPT_DIR = os.path.abspath(os.path.join(WF_DIR, "scripts"))
+
+# ---------------- 参数/路径 ----------------
+P = str(config.get("pop") or "pop")
+OUT = os.path.abspath(str(config.get("outdir") or ""))
+D00, D01, D02, D03 = f"{OUT}/00.data", f"{OUT}/01.qc", f"{OUT}/02.prune", f"{OUT}/03.pca"
+D04, D05, D06 = f"{OUT}/04.tree", f"{OUT}/05.admixture", f"{OUT}/06.LDdecay"
+D07, D08 = f"{OUT}/07.select", f"{OUT}/08.report"
+
+for _req in ("input_vcf", "fai", "gff", "outdir"):
+    if not config.get(_req):
+        raise ValueError(f"config 缺少输入参数 {_req}（所有输入文件均需显式传入，无默认值）")
+VCF = os.path.abspath(str(config["input_vcf"]))
+FAI = os.path.abspath(str(config["fai"]))
+GFF = os.path.abspath(str(config["gff"]))
+FASTA = os.path.abspath(str(config["fasta"])) if config.get("fasta") else ""
+
+S_CFG = config.get("structure", {}) or {}
+SEL_CFG = config.get("selection", {}) or {}
+RUN_CFG = config.get("run", {}) or {}
+RUN_STRUCT = bool(RUN_CFG.get("structure", True))
+RUN_SEL = bool(RUN_CFG.get("selection", True))
+S_GCOL = str(S_CFG.get("group_col", "Group"))
+SEL_GCOL = str(SEL_CFG.get("group_col", "Group"))
+
+# ---------------- 分组表/通用 groups ----------------
+def _labels(path, gcol):
+    rows = []
+    with open(path, encoding="utf-8", errors="replace") as fh:
+        for ln in fh:
+            ln = ln.rstrip("\r\n")
+            if ln.strip():
+                rows.append([x.strip() for x in (ln.split("\t") if "\t" in ln else ln.split())])
+    if not rows:
+        raise ValueError(f"分组表为空: {path}")
+    head = [x.lower() for x in rows[0]]
+    has_head = any(h in ("sample", "id", "group") for h in head) or gcol in rows[0]
+    gi = (rows[0].index(gcol) if gcol in rows[0] else (1 if len(rows[0]) > 1 else 0)) if has_head else (1 if len(rows[0]) > 1 else 0)
+    data = rows[1:] if has_head else rows
+    out = []
+    for r in data:
+        if len(r) > gi and r[gi] and r[gi] not in out:
+            out.append(r[gi])
+    return out
+
+
+def _norm_groups(raw, gcol, need_pairs):
+    if not raw:
+        raise ValueError("未提供 group 文件：请用 --group 或 config.yaml 的 groups")
+    items = []
+    if isinstance(raw, dict):
+        for k, v in raw.items():
+            items.append({"file": v, "name": k} if isinstance(v, str) else dict(v or {}, name=k))
+    else:
+        for v in raw:
+            items.append({"file": v} if isinstance(v, str) else dict(v or {}))
+    groups, seen = [], set()
+    for it in items:
+        f = os.path.abspath(str(it.get("file") or it.get("group_file")))
+        if not os.path.exists(f):
+            raise ValueError(f"group 文件不存在: {f}")
+        name = str(it.get("name") or os.path.basename(f).split(".")[0])
+        if name in seen:
+            raise ValueError(f"group 目录名重复: {name}")
+        seen.add(name)
+        labels = _labels(f, gcol)
+        aa, bb = it.get("aa"), it.get("bb")
+        if need_pairs and (not aa or not bb):
+            wl = [x for x in labels if re.search(r"wild", x, re.I)]
+            if len(labels) == 2 and len(wl) == 1:
+                bb, aa = wl[0], [x for x in labels if x != wl[0]][0]
+            else:
+                raise ValueError(f"group {name} 需显式指定 aa/bb（标签: {labels}）")
+        if need_pairs and (aa not in labels or bb not in labels):
+            raise ValueError(f"group {name} 的 aa/bb 不在标签中: {labels}")
+        groups.append({"file": f, "name": name, "aa": aa, "bb": bb})
+    return groups
+
+
+GROUPS = _norm_groups(config.get("groups"), S_GCOL, need_pairs=RUN_SEL)
+_inc = SEL_CFG.get("include_groups")
+GROUPS_SEL = [g for g in GROUPS if g["name"] in _inc] if _inc else GROUPS
+_sg = config.get("structure_group")
+if _sg:
+    _hit = [g for g in GROUPS if str(_sg) in (g["name"], g["file"], os.path.basename(g["file"]))]
+    if not _hit:
+        raise ValueError(f"structure_group={_sg} 未匹配: " + ",".join(g["name"] for g in GROUPS))
+    STRUCT, STRUCT_DEFAULTED = _hit[0], False
+else:
+    STRUCT, STRUCT_DEFAULTED = GROUPS[0], len(GROUPS) > 1
+STRUCTURE_GROUP, SAMPLES = STRUCT["name"], STRUCT["file"]
+
+_fai_total = 0
+with open(FAI) as _fh:
+    for _ln in _fh:
+        _p = _ln.split("\t")
+        if len(_p) >= 2:
+            _fai_total += int(_p[1])
+FAI_FILTER_CHR = str(int(_fai_total * 0.01))
+FAI_MAIN_FRAC = "0.01"
+MAIN_CHROMS_CMD = f"awk '{{s+=$2}} END{{printf \"%d\", s*{FAI_MAIN_FRAC}}}' {shlex.quote(FAI)}"  # unused, keep simple
+
+_maf_raw = S_CFG.get("maf", "auto")
+if isinstance(_maf_raw, str) and _maf_raw.lower() == "auto":
+    _labels_s = _labels(SAMPLES, S_GCOL)
+    _wild = any("wild" in x.lower() for x in _labels_s)
+    MAF_STR = "0.01" if _wild else "0.05"
+    MAF_WHY = "含 Wild 标签" if _wild else "无 Wild 标签"
+else:
+    MAF_STR, MAF_WHY = str(_maf_raw), "手动指定"
+
+DENO = S_CFG.get("geno", 0.2)
+DP_MIN, DP_MAX = S_CFG.get("dp_min", 3), S_CFG.get("dp_max", 80)
+LD_R2 = str(S_CFG.get("ld_r2", "50 20 0.2"))
+NPCS = str(S_CFG.get("pca_npcs", 20))
+PCA_COLORS = str(S_CFG.get("pca_colors", ""))
+NBOOT = str((S_CFG.get("tree", {}) or {}).get("nboot", 100))
+ADMIX_CFG = S_CFG.get("admixture", {}) or {}
+KMIN, KMAX = int(ADMIX_CFG.get("k_min", 2)), int(ADMIX_CFG.get("k_max", 10))
+ADMIX_JOBS_CFG = int(ADMIX_CFG.get("jobs", 9))
+ADMIX_PLOT_COLORS = (
+    (f"--group-colors '{ADMIX_CFG.get('group_colors','')}' " if ADMIX_CFG.get("group_colors") else "")
+    + (f"--admix-colors '{ADMIX_CFG.get('admix_colors','')}'" if ADMIX_CFG.get("admix_colors") else "")
+)
+LDD_CFG = S_CFG.get("lddecay", {}) or {}
+LD_MAXDIST = str(LDD_CFG.get("maxdist_kb", 500))
+LD_MIN_PAIRS = str(LDD_CFG.get("min_pairs", 0))
+LD_COLORS = str(LDD_CFG.get("colors", "#E59695,#7883B0"))
+_ld_g = S_CFG.get("ldecay_groups")
+LD_GROUPS = ",".join(_labels(SAMPLES, S_GCOL)) if _ld_g in (None, "", "auto") else str(_ld_g)
+TA_CFG = S_CFG.get("tree_admix", {}) or {}
+TA_GROUP_FILE = str(TA_CFG.get("group_file") or SAMPLES)
+TA_GCOL, TA_KS = str(TA_CFG.get("group_col", "Group")), str(TA_CFG.get("ks", "2,3,4"))
+TA_COLOR_ARGS = (
+    (f"--group-colors '{TA_CFG.get('group_colors','')}' " if TA_CFG.get("group_colors") else "")
+    + (f"--admix-colors '{TA_CFG.get('admix_colors','')}'" if TA_CFG.get("admix_colors") else "")
+)
+
+SEL_WIN, SEL_STEP = str(SEL_CFG.get("window", 20000)), str(SEL_CFG.get("step", 5000))
+TAJIMA_WIN = str(SEL_CFG.get("tajima_window", 20000))
+PI_METRIC, MERGE_DIST = str(SEL_CFG.get("pi_metric", "Pi_ratio")), str(SEL_CFG.get("merge_dist", 20000))
+XPCLR = SEL_CFG.get("xpclr", {}) or {}
+GS_CFG = SEL_CFG.get("gs", {}) or {}
+GS_ENABLED = bool(GS_CFG.get("enabled", True))
+PLOT = SEL_CFG.get("plot", {}) or {}
+PLOT_OPTS = (
+    f"-l {PLOT.get('lab_size', 12)} -t {PLOT.get('title_size', 15)} -a {PLOT.get('axis_size', 10)} -p "
+    + " ".join(shlex.quote(x) for x in str(PLOT.get("palette", "#eb65a0,#22c2e4,#4abb6b,#f28d21")).split(","))
+)
+
+# ---------------- 每条 rule 的核数（config.yaml -> cores，逐 rule 分开） ----------------
+CORE_DEF = {
+    "prepare": 1, "qc_vcf": 2, "qc_plink": 16, "prune_in": 16, "prune_bed": 4,
+    "pca_calc": 16, "pca_plot": 1, "tree_vcf": 4, "tree_boot": 16, "tree_consense": 1,
+    "tree_fastme": 4, "tree_nj": 1, "admixture_prep": 1, "admixture_run": 16,
+    "admixture_plot": 1, "tree_admix_plot": 1, "lddecay_calc": 1, "lddecay_plot": 1,
+    "select_popid": 1, "select_vcf": 2, "select_pi_calc": 1, "select_pi_plot": 1,
+    "select_fst_calc": 1, "select_fst_plot": 1, "select_rod_calc": 1, "select_rod_plot": 1,
+    "select_fst_pi_sweep": 1, "select_xpclr_calc": 8, "select_xpclr_plot": 1,
+    "select_tajimad_calc": 1, "select_tajimad_plot": 1, "select_candidate": 1,
+    "select_gs": 4, "run_params": 1, "report": 1,
+}
+_cf = config.get("cores", {}) or {}
+CORES = {k: int(_cf.get(k, v)) for k, v in CORE_DEF.items()}
+ADMIX_JOBS = max(1, min(ADMIX_JOBS_CFG, CORES["admixture_run"]))
+XPCLR_JOBS = max(1, min(int(XPCLR.get("jobs", 6)), CORES["select_xpclr_calc"]))
+GS_THREADS = max(1, min(int(GS_CFG.get("threads", 4)), CORES["select_gs"]))
+
+def _safe(s):
+    return re.sub(r"[^A-Za-z0-9_]+", "_", str(s))
+
+# ---------------- 各规则路径 ----------------
+GRP = {}
+FINAL = []
+for _g in GROUPS_SEL:
+    _n, _aa, _bb = _g["name"], _g["aa"], _g["bb"]
+    _sd = f"{D07}/{_n}"
+    _pfx = f"{_aa}_vs_{_bb}"
+    d = dict(g=_n, aa=_aa, bb=_bb, gf=_g["file"], sd=_sd, gs_dir=f"{D07}/Gs_{_n}", prefix=_pfx,
+             popa=f"{_sd}/{_aa}_popid.txt", popb=f"{_sd}/{_bb}_popid.txt",
+             keep=f"{_sd}/samples_keep.txt", vcf=f"{_sd}/{P}.{_n}.vcf.gz", tbi=f"{_sd}/{P}.{_n}.vcf.gz.tbi",
+             pi_dir=f"{_sd}/pi", fst_dir=f"{_sd}/fst", rod_dir=f"{_sd}/rod",
+             sweep_dir=f"{_sd}/fst_pi_sweep", xpclr_dir=f"{_sd}/xpclr",
+             taj_dir=f"{_sd}/tajimad", cand_dir=f"{_sd}/candidate")
+    d["pi"] = {_aa: f"{_sd}/pi/pi.{_aa}.windowed.pi", _bb: f"{_sd}/pi/pi.{_bb}.windowed.pi"}
+    d["fst"] = f"{_sd}/fst/Fst.{_aa}.{_bb}.windowed.weir.fst"
+    d["rod"] = f"{_sd}/rod/ROD.{_aa}.{_bb}.txt"
+    d["xpclr"] = f"{_sd}/xpclr/{_aa}_{_bb}_all.chr.xpclr"
+    d["taj"] = {_aa: f"{_sd}/tajimad/{_aa}.Tajima.D", _bb: f"{_sd}/tajimad/{_bb}.Tajima.D"}
+    GRP[_n] = d
+
+# 00.data 软链（只读）
+DLINKS = {f"{D00}/{P}.input.vcf": VCF, f"{D00}/{P}_group.txt": SAMPLES}
+for _g in GROUPS:
+    DLINKS[f"{D00}/{os.path.basename(_g['file'])}"] = _g["file"]
+for _k, _v in (("fai", FAI), ("gff", GFF), ("fasta", FASTA)):
+    if _v:
+        DLINKS[f"{D00}/ref/{os.path.basename(_v)}"] = _v
+
+# 参数快照文件（一行命令，便于 dry-run 输出和 shell 快照）
+PARAM_LINES = [
+    f"# {P} SOP run parameters (Snakemake)",
+    f"POP={P}", f"MAF={MAF_STR}", f"GENO={DENO}", f"DP_MIN={DP_MIN}", f"DP_MAX={DP_MAX}",
+    f"LD_R2={LD_R2}", f"N_BOOT={NBOOT}", f"PCA_NPCS={NPCS}",
+    f"ADMIX_KMIN={KMIN}", f"ADMIX_KMAX={KMAX}", f"ADMIX_JOBS={ADMIX_JOBS}",
+    f"LD_GROUPS={LD_GROUPS}", f"LD_MAXDIST={LD_MAXDIST}", f"LD_MIN_PAIRS={LD_MIN_PAIRS}",
+    f"SELECT_WIN={SEL_WIN}", f"SELECT_STEP={SEL_STEP}", f"TAJIMA_WIN={TAJIMA_WIN}",
+    f"PI_METRIC={PI_METRIC}", f"MERGE_DIST={MERGE_DIST}", f"XPCLR_JOBS={XPCLR_JOBS}",
+    f"XPCLR_RRATE={XPCLR.get('rrate', '4e-8')}", f"XPCLR_MAXSNPS={XPCLR.get('maxsnps', 250)}",
+    f"XPCLR_LD={XPCLR.get('ld', 0.95)}",
+    f"GS_WINDOW={GS_CFG.get('window', 100000)}", f"GS_STEP={GS_CFG.get('step', 10000)}",
+    f"GS_FLANK={GS_CFG.get('flank', 1000)}", f"GS_MIN_SNP={GS_CFG.get('min_snp', 10)}",
+    f"GS_Z={GS_CFG.get('z', 2)}", f"GS_TRIM_SD={GS_CFG.get('trim_sd', 2)}",
+    f"GS_TAIL_Q={GS_CFG.get('pi_ratio_tail_q', 0.975)}", f"GS_ABS={GS_CFG.get('pi_ratio_abs', -1)}",
+    f"GS_MERGE_GAP={GS_CFG.get('merge_gap', 0)}",
+    f"FAI_FILTER_CHR={FAI_FILTER_CHR}", f"INPUT_VCF={VCF}", f"FAI={FAI}", f"GFF={GFF}",
+    f"FASTA={FASTA}", f"SAMPLES={SAMPLES}", f"STRUCTURE_GROUP={STRUCTURE_GROUP}",
+    "SELECTION_GROUPS=" + ",".join(GRP.keys()),
+    "SELECTION_GROUP_FILES=" + ";".join(f"{g['name']}:{g['file']}" for g in GROUPS_SEL),
+    "CORES=" + ";".join(f"{k}:{v}" for k, v in CORES.items()),
+]
+PREP_CMD = "mkdir -p " + " ".join([D00, f"{D00}/ref", D01, D02, D03, D04, D05, D06, D07, D08,
+                                    f"{OUT}/_stale", f"{OUT}/benchmarks", f"{OUT}/shell",
+                                    f"{OUT}/_cluster/logs"])
+PREP_CMD += "".join(f" && ln -sfn {shlex.quote(s)} {shlex.quote(d)}" for d, s in DLINKS.items())
+RP_CMD = f"mkdir -p {D08} && printf '%s\\n' " + " ".join(shlex.quote(x) for x in PARAM_LINES) + f" > {D08}/run_params.txt"
+
+# 最终输出（report 输入，所有上游自动构建）
+FINAL = list(DLINKS.keys())
+if RUN_STRUCT:
+    FINAL += [f"{D03}/{P}.pca.pdf", f"{D04}/{P}.consense.tree", f"{D04}/{P}.nj.tree",
+              f"{D04}/p_dis_all.nwk", f"{D05}/{P}.admix_admix_multiK.pdf",
+              f"{D05}/{P}.admix_cv_error.pdf", f"{D05}/{P}.tree_admix.pdf", f"{D06}/{P}.lddecay.pdf"]
+if RUN_SEL:
+    for _n, gi in GRP.items():
+        _a, _b = gi["aa"], gi["bb"]
+        for _t in (_a, _b):
+            FINAL += [f"{gi['pi_dir']}/pi.{_t}_manhattan.pdf", f"{gi['pi_dir']}/pi.{_t}.smoothline.pdf",
+                      f"{gi['taj_dir']}/TajimaD.{_t}_manhattan.pdf", f"{gi['taj_dir']}/TajimaD.{_t}.smoothline.pdf"]
+        FINAL += [f"{gi['fst_dir']}/Fst.{_a}.{_b}_manhattan.pdf",
+                  f"{gi['fst_dir']}/Fst.{_a}.{_b}_vline_manhattan.pdf",
+                  f"{gi['fst_dir']}/Fst.{_a}.{_b}_smoothline.pdf",
+                  f"{gi['rod_dir']}/ROD.{_a}.{_b}_manhattan.pdf",
+                  f"{gi['rod_dir']}/ROD.{_a}.{_b}.smoothline.pdf",
+                  f"{gi['sweep_dir']}/fst-pi.{_a}-vs-{_b}.pdf",
+                  f"{gi['xpclr_dir']}/{_a}_{_b}_all.chr.xpclr",
+                  f"{gi['xpclr_dir']}/{_a}_{_b}_all.chr.xpclr_manhattan.pdf",
+                  f"{gi['xpclr_dir']}/{_a}_{_b}_all.chr.xpclr.smoothline.pdf",
+                  f"{gi['cand_dir']}/{gi['prefix']}.candidate_regions_merge{MERGE_DIST}.bed",
+                  f"{gi['cand_dir']}/{gi['prefix']}.candidate_regions_merge{MERGE_DIST}_genes.tsv"]
+        if GS_ENABLED:
+            FINAL += [f"{gi['gs_dir']}/{gi['prefix']}.psg_genes.tsv",
+                      f"{gi['gs_dir']}/{gi['prefix']}.gs_summary.txt"]
+
+print("=" * 66)
+print(f"[提示] 运行开关: 群体结构={'开' if RUN_STRUCT else '关'} | 受选择={'开' if RUN_SEL else '关'}")
+print(f"[提示] 结构分析 group: {STRUCTURE_GROUP} ({SAMPLES}; {MAF_WHY} -> MAF={MAF_STR})")
+if STRUCT_DEFAULTED:
+    print("[提示] 多个 group 未指定 structure_group，默认第一个")
+if RUN_SEL:
+    print(f"[提示] 受选择分析组({len(GRP)}): " + ", ".join(f"{g}({d['aa']} vs {d['bb']})" for g, d in GRP.items()))
+print(f"[提示] 结果目录: {OUT} | FAI_FILTER_CHR={FAI_FILTER_CHR}")
+print("=" * 66)
+
+# ============================================================
+# 规则
+# ============================================================
+rule all:
+    input:
+        f"{D08}/report.md"
+
+
+rule prepare:
+    input:
+        list(DLINKS.values())
+    output:
+        list(DLINKS.keys())
+    threads: CORES["prepare"]
+    benchmark: f"{OUT}/benchmarks/prepare.tsv"
+    shell:
+        PREP_CMD
+
+
+# ---------------- 01.qc ----------------
+rule qc_vcf:
+    input:
+        vcf=VCF, fai=FAI, samples=SAMPLES
+    output:
+        vcf=f"{D01}/{P}.qc.vcf.gz", tbi=f"{D01}/{P}.qc.vcf.gz.tbi",
+        samples=f"{D01}/{P}.qc.samples.txt"
+    threads: CORES["qc_vcf"]
+    benchmark: f"{OUT}/benchmarks/qc_vcf.tsv"
+    shell:
+        "mkdir -p {D01} && awk 'NR==1 && tolower($1)==\"sample\"{{next}}{{print $1}}' {input.samples} | sort -u > {output.samples} "
+        "&& THR=$(awk '{{s+=$2}} END{{printf \"%d\", s*0.01}}' {input.fai}) "
+        "&& CHROMS=$(awk -v t=\"$THR\" '$2>=t{{printf \"%s%s\", sep, $1; sep=\",\"}}' {input.fai}) "
+        "&& bcftools view -t \"$CHROMS\" -S {output.samples} -Ou {input.vcf} "
+        "| bcftools view -f PASS,. -Ou | bcftools view -v snps -m2 -M2 -Ou "
+        "| bcftools view -i 'F_MISSING<=0.2 && MAC>=2' -Oz -o {output.vcf} && tabix -p vcf {output.vcf}"
+
+rule qc_plink:
+    input:
+        vcf=f"{D01}/{P}.qc.vcf.gz"
+    output:
+        bed=f"{D01}/{P}.qc.bed", bim=f"{D01}/{P}.qc.bim", fam=f"{D01}/{P}.qc.fam"
+    threads: CORES["qc_plink"]
+    benchmark: f"{OUT}/benchmarks/qc_plink.tsv"
+    params:
+        maf=MAF_STR, geno=DENO, dp_min=DP_MIN, dp_max=DP_MAX, out=f"{D01}/{P}.qc"
+    shell:
+        "plink2 --vcf {input.vcf} --double-id --snps-only just-acgt --max-alleles 2 --vcf-half-call missing "
+        "--vcf-min-dp {params.dp_min} --vcf-max-dp {params.dp_max} --maf {params.maf} --geno {params.geno} "
+        "--set-all-var-ids '@:#' --make-bed --threads {threads} --out {params.out}"
+
+
+# ---------------- 02.prune ----------------
+rule prune_in:
+    input:
+        bed=f"{D01}/{P}.qc.bed", bim=f"{D01}/{P}.qc.bim", fam=f"{D01}/{P}.qc.fam"
+    output:
+        pin=f"{D02}/{P}.prune.prune.in", pout=f"{D02}/{P}.prune.prune.out"
+    threads: CORES["prune_in"]
+    benchmark: f"{OUT}/benchmarks/prune_in.tsv"
+    params:
+        bfile=f"{D01}/{P}.qc", out=f"{D02}/{P}.prune"
+    shell:
+        "plink2 --bfile {params.bfile} --indep-pairwise {LD_R2} --threads {threads} --out {params.out}"
+
+rule prune_bed:
+    input:
+        bed=f"{D01}/{P}.qc.bed", bim=f"{D01}/{P}.qc.bim", fam=f"{D01}/{P}.qc.fam",
+        pin=f"{D02}/{P}.prune.prune.in"
+    output:
+        bed=f"{D02}/{P}.pruned.bed", bim=f"{D02}/{P}.pruned.bim", fam=f"{D02}/{P}.pruned.fam"
+    threads: CORES["prune_bed"]
+    benchmark: f"{OUT}/benchmarks/prune_bed.tsv"
+    shell:
+        "plink2 --bfile {D01}/{P}.qc --extract {input.pin} --make-bed --threads {threads} --out {D02}/{P}.pruned"
+
+
+# ---------------- 03.pca ----------------
+rule pca_calc:
+    input:
+        bed=f"{D02}/{P}.pruned.bed", bim=f"{D02}/{P}.pruned.bim", fam=f"{D02}/{P}.pruned.fam"
+    output:
+        eigenvec=f"{D03}/{P}.pca.eigenvec", eigenval=f"{D03}/{P}.pca.eigenval"
+    threads: CORES["pca_calc"]
+    benchmark: f"{OUT}/benchmarks/pca_calc.tsv"
+    shell:
+        "mkdir -p {D03} && plink2 --bfile {D02}/{P}.pruned --pca {NPCS} --threads {threads} --out {D03}/{P}.pca"
+
+rule pca_plot:
+    input:
+        eigenvec=f"{D03}/{P}.pca.eigenvec", group=SAMPLES
+    output:
+        pdf=f"{D03}/{P}.pca.pdf", png=f"{D03}/{P}.pca.png"
+    threads: CORES["pca_plot"]
+    benchmark: f"{OUT}/benchmarks/pca_plot.tsv"
+    params:
+        color_arg=(f"-c '{PCA_COLORS}'" if PCA_COLORS else "")
+    shell:
+        "\"$SOP_RSCRIPT\" {SCRIPT_DIR}/plot_pca.r -i {input.eigenvec} -f {input.group} -g {S_GCOL} "
+        "--name {P}.pca -o {D03} {params.color_arg}"
+
+
+# ---------------- 04.tree ----------------
+rule tree_vcf:
+    input:
+        bed=f"{D02}/{P}.pruned.bed", bim=f"{D02}/{P}.pruned.bim", fam=f"{D02}/{P}.pruned.fam"
+    output:
+        vcfgz=f"{D04}/{P}.tree.vcf.gz"
+    threads: CORES["tree_vcf"]
+    benchmark: f"{OUT}/benchmarks/tree_vcf.tsv"
+    shell:
+        "mkdir -p {D04} && plink2 --bfile {D02}/{P}.pruned --recode vcf-iid --threads {threads} --out {D04}/{P}.tree && bgzip -f {D04}/{P}.tree.vcf"
+
+rule tree_boot:
+    input:
+        vcfgz=f"{D04}/{P}.tree.vcf.gz"
+    output:
+        mats=[f"{D04}/p_dis_{i}.mat" for i in range(1, int(NBOOT) + 1)]
+    threads: CORES["tree_boot"]
+    benchmark: f"{OUT}/benchmarks/tree_boot.tsv"
+    shell:
+        "cd {D04} && parallel -j {threads} \"VCF2Dis -i {P}.tree.vcf.gz -o p_dis_{{}}.mat -Rand 0.25\" ::: $(seq 1 {NBOOT})"
+
+rule tree_consense:
+    input:
+        mats=[f"{D04}/p_dis_{i}.mat" for i in range(1, int(NBOOT) + 1)]
+    output:
+        nout=f"{D04}/{P}.neighbor.out", ntree=f"{D04}/{P}.neighbor.tree",
+        cout=f"{D04}/{P}.consense.out", ctree=f"{D04}/{P}.consense.tree"
+    threads: CORES["tree_consense"]
+    benchmark: f"{OUT}/benchmarks/tree_consense.tsv"
+    shell:
+        "mkdir -p {D04}/work_consense && cd {D04}/work_consense && : > dnadist.out "
+        "&& for i in $(seq 1 {NBOOT}); do cat {D04}/p_dis_$i.mat >> dnadist.out; done "
+        "&& printf 'dnadist.out\\nM\\n%s\\n9\\nY\\n' {NBOOT} > neighbor.par && neighbor < neighbor.par "
+        "&& mv outfile {output.nout} && mv outtree {output.ntree} "
+        "&& printf '{output.ntree}\\nY\\n' > consense.par && consense < consense.par "
+        "&& mv outfile {output.cout} && mv outtree {output.ctree}"
+
+rule tree_fastme:
+    input:
+        vcfgz=f"{D04}/{P}.tree.vcf.gz"
+    output:
+        mat=f"{D04}/p_dis_all.mat", nwk=f"{D04}/p_dis_all.nwk"
+    threads: CORES["tree_fastme"]
+    benchmark: f"{OUT}/benchmarks/tree_fastme.tsv"
+    shell:
+        "cd {D04} && VCF2Dis -i {P}.tree.vcf.gz -o p_dis_all.mat && fastme -i p_dis_all.mat -o p_dis_all.nwk"
+
+rule tree_nj:
+    input:
+        mat=f"{D04}/p_dis_all.mat"
+    output:
+        tree=f"{D04}/{P}.nj.tree", out=f"{D04}/{P}.nj.out"
+    threads: CORES["tree_nj"]
+    benchmark: f"{OUT}/benchmarks/tree_nj.tsv"
+    shell:
+        "mkdir -p {D04}/work_nj && cd {D04}/work_nj && printf '{D04}/p_dis_all.mat\\nY\\n' > nj_fulldist.par "
+        "&& neighbor < nj_fulldist.par > nj_fulldist.log 2>&1 && mv outtree {output.tree} && mv outfile {output.out}"
+
+
+# ---------------- 05.admixture ----------------
+rule admixture_prep:
+    input:
+        bed=f"{D02}/{P}.pruned.bed", bim=f"{D02}/{P}.pruned.bim", fam=f"{D02}/{P}.pruned.fam"
+    output:
+        bed=f"{D05}/{P}.admix.bed", bim=f"{D05}/{P}.admix.bim", fam=f"{D05}/{P}.admix.fam"
+    threads: CORES["admixture_prep"]
+    benchmark: f"{OUT}/benchmarks/admixture_prep.tsv"
+    shell:
+        "mkdir -p {D05} && cp {D02}/{P}.pruned.bed {output.bed} && cp {D02}/{P}.pruned.bim {output.bim} "
+        "&& cp {D02}/{P}.pruned.fam {output.fam} "
+        "&& awk 'BEGIN{{OFS=\"\\t\"}} {{chr=$1; gsub(/Chr|chr/,\"\",chr); print chr,$2,$3,$4,$5,$6}}' {output.bim} > {D05}/{P}.admix_num.bim "
+        "&& mv {D05}/{P}.admix_num.bim {output.bim}"
+
+rule admixture_run:
+    input:
+        bed=f"{D05}/{P}.admix.bed", bim=f"{D05}/{P}.admix.bim", fam=f"{D05}/{P}.admix.fam"
+    output:
+        qs=[f"{D05}/{P}.admix.{k}.Q" for k in range(KMIN, KMAX + 1)],
+        ps=[f"{D05}/{P}.admix.{k}.P" for k in range(KMIN, KMAX + 1)],
+        logs=[f"{D05}/{P}.admix.logK{k}.out" for k in range(KMIN, KMAX + 1)]
+    threads: CORES["admixture_run"]
+    benchmark: f"{OUT}/benchmarks/admixture_run.tsv"
+    params:
+        jobs=ADMIX_JOBS, kmin=KMIN, kmax=KMAX
+    shell:
+        "cd {D05} && parallel -j {params.jobs} \"admixture --cv {P}.admix.bed {{}} > {P}.admix.logK{{}}.out\" ::: $(seq {params.kmin} {params.kmax})"
+
+rule admixture_plot:
+    input:
+        bed=f"{D05}/{P}.admix.bed", fam=f"{D05}/{P}.admix.fam",
+        qs=[f"{D05}/{P}.admix.{k}.Q" for k in range(KMIN, KMAX + 1)], group=SAMPLES
+    output:
+        multiK_pdf=f"{D05}/{P}.admix_admix_multiK.pdf", multiK_png=f"{D05}/{P}.admix_admix_multiK.png",
+        cv_pdf=f"{D05}/{P}.admix_cv_error.pdf", cv_png=f"{D05}/{P}.admix_cv_error.png"
+    threads: CORES["admixture_plot"]
+    benchmark: f"{OUT}/benchmarks/admixture_plot.tsv"
+    params:
+        color_args=ADMIX_PLOT_COLORS
+    shell:
+        "python3 {SCRIPT_DIR}/plot_admixture.py -d {D05} -g {input.group} --group-col {S_GCOL} "
+        "--q-prefix {P}.admix --prefix {P}.admix_ -o {D05} {params.color_args}"
+
+rule tree_admix_plot:
+    input:
+        tree=f"{D04}/p_dis_all.nwk", eigenvec=f"{D03}/{P}.pca.eigenvec",
+        group=TA_GROUP_FILE, admix_fam=f"{D05}/{P}.admix.fam"
+    output:
+        pdf=f"{D05}/{P}.tree_admix.pdf", png=f"{D05}/{P}.tree_admix.png"
+    threads: CORES["tree_admix_plot"]
+    benchmark: f"{OUT}/benchmarks/tree_admix_plot.tsv"
+    params:
+        color_args=TA_COLOR_ARGS
+    shell:
+        "\"$SOP_RSCRIPT\" {SCRIPT_DIR}/plot_tree_admix.R -t {input.tree} -e {input.eigenvec} -f {input.group} "
+        "-g {TA_GCOL} -d {D05} --admix-prefix {P}.admix -k {TA_KS} -n {P}.tree_admix -o {D05} {params.color_args}"
+
+
+# ---------------- 06.LDdecay ----------------
+for _lg in [x.strip() for x in LD_GROUPS.split(",") if x.strip()]:
+    _ls = _safe(_lg)
+    rule:
+        name: f"lddecay_calc_{_ls}"
+        input:
+            vcf=f"{D01}/{P}.qc.vcf.gz", group=SAMPLES
+        output:
+            popid=f"{D06}/{_lg}.popid.txt", stat=f"{D06}/{_lg}.stat.gz"
+        threads: CORES["lddecay_calc"]
+        benchmark: f"{OUT}/benchmarks/lddecay_calc_{_ls}.tsv"
+        params:
+            gcol=S_GCOL, maxdist=LD_MAXDIST, glabel=_lg, outstat=f"{D06}/{_lg}.stat"
+        shell:
+            "mkdir -p {D06} && awk -v g='{params.glabel}' -v col='{params.gcol}' "
+            "'BEGIN{{FS=\"\\t\"}} NR==1{{for(i=1;i<=NF;i++) if($i==col) c=i; if(c==0) c=2; next}} $c==g {{print $1}}' "
+            "{input.group} > {output.popid} "
+            "&& PopLDdecay -InVCF {input.vcf} -SubPop {output.popid} -MaxDist {params.maxdist} -OutStat {params.outstat}"
+
+rule lddecay_plot:
+    input:
+        stats=[f"{D06}/{x.strip()}.stat.gz" for x in LD_GROUPS.split(",") if x.strip()]
+    output:
+        listfile=f"{D06}/ld_decay.list",
+        pdf=f"{D06}/{P}.lddecay.pdf", png=f"{D06}/{P}.lddecay.png",
+        tsvs=[f"{D06}/{P}.lddecay.{x.strip()}.lddecay.tsv" for x in LD_GROUPS.split(",") if x.strip()]
+    threads: CORES["lddecay_plot"]
+    benchmark: f"{OUT}/benchmarks/lddecay_plot.tsv"
+    params:
+        colors=LD_COLORS, min_pairs=LD_MIN_PAIRS,
+        list_lines=" && ".join(f"printf '%s\\t%s\\n' '{x.strip()}' '{x.strip()}.stat.gz'" for x in LD_GROUPS.split(",") if x.strip())
+    shell:
+        "cd {D06} && ( {params.list_lines} ) > {output.listfile} "
+        "&& \"$SOP_RSCRIPT\" {SCRIPT_DIR}/plot_lddecay.R -l {output.listfile} -n {P}.lddecay -o {D06} "
+        "--min-pairs {params.min_pairs} --colors '{params.colors}'"
+
+
+# ---------------- 07.select：每个 group 拆分规则 ----------------
+for _g, gi in GRP.items():
+    _a, _b, _ts_a, _ts_b = gi["aa"], gi["bb"], _safe(gi["aa"]), _safe(gi["bb"])
+
+    rule:
+        name: f"select_popid_{_g}"
+        input:
+            gf=gi["gf"]
+        output:
+            aa=gi["popa"], bb=gi["popb"], keep=gi["keep"]
+        threads: CORES["select_popid"]
+        benchmark: f"{OUT}/benchmarks/select_popid_{_g}.tsv"
+        params:
+            sd=gi["sd"], aa=_a, bb=_b, gcol=SEL_GCOL
+        shell:
+            "mkdir -p {params.sd} && awk -v g='{params.aa}' -v col='{params.gcol}' "
+            "'BEGIN{{FS=\"\\t\"; n=split(g,a,\",\"); for(i=1;i<=n;i++) keep[a[i]]=1}} "
+            "NR==1{{for(i=1;i<=NF;i++) if($i==col) c=i; if(c==0) c=2; next}} ($c in keep){{print $1}}' "
+            "{input.gf} > {output.aa} && awk -v g='{params.bb}' -v col='{params.gcol}' "
+            "'BEGIN{{FS=\"\\t\"; n=split(g,a,\",\"); for(i=1;i<=n;i++) keep[a[i]]=1}} "
+            "NR==1{{for(i=1;i<=NF;i++) if($i==col) c=i; if(c==0) c=2; next}} ($c in keep){{print $1}}' "
+            "{input.gf} > {output.bb} && sort -u {output.aa} {output.bb} > {output.keep}"
+
+    rule:
+        name: f"select_vcf_{_g}"
+        input:
+            qc=f"{D01}/{P}.qc.vcf.gz", qc_tbi=f"{D01}/{P}.qc.vcf.gz.tbi",
+            keep=gi["keep"], pops=[gi["popa"], gi["popb"]]
+        output:
+            vcf=gi["vcf"], tbi=gi["tbi"]
+        threads: CORES["select_vcf"]
+        benchmark: f"{OUT}/benchmarks/select_vcf_{_g}.tsv"
+        shell:
+            "N_KEEP=$(wc -l < {input.keep}); N_QC=$(bcftools query -l {input.qc} | wc -l); "
+            "if [ \"$N_KEEP\" -eq \"$N_QC\" ]; then "
+            "ln -sfn \"$(readlink -f {input.qc})\" {output.vcf}; ln -sfn \"$(readlink -f {input.qc_tbi})\" {output.tbi}; "
+            "else bcftools view -S {input.keep} -Ou {input.qc} | bcftools view -i 'F_MISSING<=0.2 && MAC>=2' -Oz -o {output.vcf} && tabix -p vcf {output.vcf}; fi"
+
+    for _tag, _list, _safe_tag in ((_a, gi["popa"], _ts_a), (_b, gi["popb"], _ts_b)):
+        rule:
+            name: f"select_pi_calc_{_g}_{_safe_tag}"
+            input:
+                vcf=gi["vcf"], samples=_list
+            output:
+                pi=gi["pi"][_tag]
+            threads: CORES["select_pi_calc"]
+            benchmark: f"{OUT}/benchmarks/select_pi_calc_{_g}_{_safe_tag}.tsv"
+            params:
+                outdir=gi["pi_dir"], tag=_tag, win=SEL_WIN, step_=SEL_STEP
+            shell:
+                "mkdir -p {params.outdir} && vcftools --gzvcf {input.vcf} --window-pi {params.win} "
+                "--window-pi-step {params.step_} --keep {input.samples} --out {params.outdir}/pi.{params.tag}"
+
+        rule:
+            name: f"select_pi_plot_{_g}_{_safe_tag}"
+            input:
+                pi=gi["pi"][_tag]
+            output:
+                mh_pdf=f"{gi['pi_dir']}/pi.{_tag}_manhattan.pdf",
+                mh_png=f"{gi['pi_dir']}/pi.{_tag}_manhattan.png",
+                sm_pdf=f"{gi['pi_dir']}/pi.{_tag}.smoothline.pdf",
+                sm_png=f"{gi['pi_dir']}/pi.{_tag}.smoothline.png"
+            threads: CORES["select_pi_plot"]
+            benchmark: f"{OUT}/benchmarks/select_pi_plot_{_g}_{_safe_tag}.tsv"
+            params:
+                outdir=gi["pi_dir"], tag=_tag, opts=PLOT_OPTS
+            shell:
+                "\"$SOP_RSCRIPT\" {SCRIPT_DIR}/plot_pi_manhattan.r -i {input.pi} -F {FAI} -f {FAI_FILTER_CHR} "
+                "-n pi.{params.tag} -o {params.outdir} {params.opts} "
+                "&& \"$SOP_RSCRIPT\" {SCRIPT_DIR}/plot_pi_smooth.r -i {input.pi} -F {FAI} -f {FAI_FILTER_CHR} "
+                "-n pi.{params.tag}.smoothline -o {params.outdir} {params.opts}"
+
+        rule:
+            name: f"select_tajimad_calc_{_g}_{_safe_tag}"
+            input:
+                vcf=gi["vcf"], samples=_list
+            output:
+                taj=gi["taj"][_tag]
+            threads: CORES["select_tajimad_calc"]
+            benchmark: f"{OUT}/benchmarks/select_tajimad_calc_{_g}_{_safe_tag}.tsv"
+            params:
+                outdir=gi["taj_dir"], tag=_tag, win=TAJIMA_WIN
+            shell:
+                "mkdir -p {params.outdir} && vcftools --gzvcf {input.vcf} --TajimaD {params.win} "
+                "--keep {input.samples} --out {params.outdir}/{params.tag}"
+
+        rule:
+            name: f"select_tajimad_plot_{_g}_{_safe_tag}"
+            input:
+                taj=gi["taj"][_tag]
+            output:
+                mh_pdf=f"{gi['taj_dir']}/TajimaD.{_tag}_manhattan.pdf",
+                mh_png=f"{gi['taj_dir']}/TajimaD.{_tag}_manhattan.png",
+                sm_pdf=f"{gi['taj_dir']}/TajimaD.{_tag}.smoothline.pdf",
+                sm_png=f"{gi['taj_dir']}/TajimaD.{_tag}.smoothline.png"
+            threads: CORES["select_tajimad_plot"]
+            benchmark: f"{OUT}/benchmarks/select_tajimad_plot_{_g}_{_safe_tag}.tsv"
+            params:
+                outdir=gi["taj_dir"], tag=_tag, opts=PLOT_OPTS
+            shell:
+                "\"$SOP_RSCRIPT\" {SCRIPT_DIR}/plot_tajimad_manhattan.r -i {input.taj} -F {FAI} -f {FAI_FILTER_CHR} "
+                "-n TajimaD.{params.tag} -o {params.outdir} {params.opts} "
+                "&& \"$SOP_RSCRIPT\" {SCRIPT_DIR}/plot_tajimad_smooth.r -i {input.taj} -F {FAI} -f {FAI_FILTER_CHR} "
+                "-n TajimaD.{params.tag}.smoothline -o {params.outdir} {params.opts}"
+
+    rule:
+        name: f"select_fst_calc_{_g}"
+        input:
+            vcf=gi["vcf"], aa_list=gi["popa"], bb_list=gi["popb"]
+        output:
+            fst=gi["fst"]
+        threads: CORES["select_fst_calc"]
+        benchmark: f"{OUT}/benchmarks/select_fst_calc_{_g}.tsv"
+        params:
+            outdir=gi["fst_dir"], prefix=f"Fst.{_a}.{_b}", win=SEL_WIN, step_=SEL_STEP
+        shell:
+            "mkdir -p {params.outdir} && vcftools --gzvcf {input.vcf} --fst-window-size {params.win} "
+            "--fst-window-step {params.step_} --weir-fst-pop {input.aa_list} --weir-fst-pop {input.bb_list} "
+            "--out {params.outdir}/{params.prefix}"
+
+    rule:
+        name: f"select_fst_plot_{_g}"
+        input:
+            fst=gi["fst"]
+        output:
+            mh_pdf=f"{gi['fst_dir']}/Fst.{_a}.{_b}_manhattan.pdf",
+            mh_png=f"{gi['fst_dir']}/Fst.{_a}.{_b}_manhattan.png",
+            vl_pdf=f"{gi['fst_dir']}/Fst.{_a}.{_b}_vline_manhattan.pdf",
+            vl_png=f"{gi['fst_dir']}/Fst.{_a}.{_b}_vline_manhattan.png",
+            sm_pdf=f"{gi['fst_dir']}/Fst.{_a}.{_b}_smoothline.pdf",
+            sm_png=f"{gi['fst_dir']}/Fst.{_a}.{_b}_smoothline.png"
+        threads: CORES["select_fst_plot"]
+        benchmark: f"{OUT}/benchmarks/select_fst_plot_{_g}.tsv"
+        params:
+            outdir=gi["fst_dir"], prefix=f"Fst.{_a}.{_b}", opts=PLOT_OPTS
+        shell:
+            "\"$SOP_RSCRIPT\" {SCRIPT_DIR}/plot_fst_manhattan.r -i {input.fst} -F {FAI} -f {FAI_FILTER_CHR} "
+            "-n {params.prefix} -o {params.outdir} {params.opts} "
+            "&& \"$SOP_RSCRIPT\" {SCRIPT_DIR}/plot_fst_manhattan.r -i {input.fst} -F {FAI} -f {FAI_FILTER_CHR} "
+            "-n {params.prefix}_vline --vline -o {params.outdir} {params.opts} "
+            "&& \"$SOP_RSCRIPT\" {SCRIPT_DIR}/plot_fst_smooth.r -i {input.fst} -F {FAI} -f {FAI_FILTER_CHR} "
+            "-n {params.prefix}_smoothline -o {params.outdir} {params.opts}"
+
+    rule:
+        name: f"select_rod_calc_{_g}"
+        input:
+            pi_a=gi["pi"][_a], pi_b=gi["pi"][_b]
+        output:
+            rod=gi["rod"]
+        threads: CORES["select_rod_calc"]
+        benchmark: f"{OUT}/benchmarks/select_rod_calc_{_g}.tsv"
+        params:
+            outdir=gi["rod_dir"], prefix=f"ROD.{_a}.{_b}"
+        shell:
+            "mkdir -p {params.outdir} && \"$SOP_RSCRIPT\" {SCRIPT_DIR}/calc_rod.r "
+            "-a {input.pi_a} -b {input.pi_b} -p {params.prefix} -o {params.outdir}"
+
+    rule:
+        name: f"select_rod_plot_{_g}"
+        input:
+            rod=gi["rod"]
+        output:
+            mh_pdf=f"{gi['rod_dir']}/ROD.{_a}.{_b}_manhattan.pdf",
+            mh_png=f"{gi['rod_dir']}/ROD.{_a}.{_b}_manhattan.png",
+            sm_pdf=f"{gi['rod_dir']}/ROD.{_a}.{_b}.smoothline.pdf",
+            sm_png=f"{gi['rod_dir']}/ROD.{_a}.{_b}.smoothline.png"
+        threads: CORES["select_rod_plot"]
+        benchmark: f"{OUT}/benchmarks/select_rod_plot_{_g}.tsv"
+        params:
+            outdir=gi["rod_dir"], prefix=f"ROD.{_a}.{_b}", opts=PLOT_OPTS
+        shell:
+            "\"$SOP_RSCRIPT\" {SCRIPT_DIR}/plot_rod_manhattan.r -i {input.rod} -F {FAI} -f {FAI_FILTER_CHR} "
+            "-n {params.prefix} -o {params.outdir} {params.opts} "
+            "&& \"$SOP_RSCRIPT\" {SCRIPT_DIR}/plot_rod_smooth.r -i {input.rod} -F {FAI} -f {FAI_FILTER_CHR} "
+            "-n {params.prefix}.smoothline -o {params.outdir} {params.opts}"
+
+    rule:
+        name: f"select_fst_pi_sweep_{_g}"
+        input:
+            fst=gi["fst"], pi_a=gi["pi"][_a], pi_b=gi["pi"][_b]
+        output:
+            pdf=f"{gi['sweep_dir']}/fst-pi.{_a}-vs-{_b}.pdf",
+            png=f"{gi['sweep_dir']}/fst-pi.{_a}-vs-{_b}.png",
+            sel=f"{gi['sweep_dir']}/fst-pi.{_a}-vs-{_b}.selected.region.txt",
+            merged=f"{gi['sweep_dir']}/fst-pi.{_a}-vs-{_b}.merged.all.txt"
+        threads: CORES["select_fst_pi_sweep"]
+        benchmark: f"{OUT}/benchmarks/select_fst_pi_sweep_{_g}.tsv"
+        params:
+            outdir=gi["sweep_dir"], name=f"fst-pi.{_a}-vs-{_b}"
+        shell:
+            "mkdir -p {params.outdir} && for fmt in pdf png; do "
+            "\"$SOP_RSCRIPT\" {SCRIPT_DIR}/fst_pi_sweep.r --fst {input.fst} --pi1 {input.pi_a} --pi2 {input.pi_b} "
+            "--zscore --log2 -A {_a} -B {_b} -c 0.05 -n {params.name} -f $fmt -o {params.outdir}; done"
+
+    rule:
+        name: f"select_xpclr_calc_{_g}"
+        input:
+            vcf=gi["vcf"], aa_list=gi["popa"], bb_list=gi["popb"]
+        output:
+            xpclr=gi["xpclr"]
+        threads: CORES["select_xpclr_calc"]
+        benchmark: f"{OUT}/benchmarks/select_xpclr_calc_{_g}.tsv"
+        params:
+            outdir=gi["xpclr_dir"], aa=_a, bb=_b, fai=FAI,
+            jobs=XPCLR_JOBS, win=SEL_WIN, step_=SEL_STEP,
+            rrate=str(XPCLR.get("rrate", "4e-8")),
+            maxsnps=str(XPCLR.get("maxsnps", 250)), ld=str(XPCLR.get("ld", 0.95))
+        shell:
+            "mkdir -p {params.outdir} && cd {params.outdir} && THR=$(awk '{{s+=$2}} END{{printf \"%d\", s*0.01}}' {params.fai}) "
+            "&& CHROMS=$(awk -v t=\"$THR\" '$2>=t{{printf \"%s%s\", sep, $1; sep=\",\"}}' {params.fai}) "
+            "&& CHROM_ARG=$(echo \"$CHROMS\" | tr ',' ' ') "
+            "&& parallel -j {params.jobs} '\"$SOP_XPCLR_PY\" \"$SOP_XPCLR_BIN\" --format vcf --input {input.vcf} "
+            "--samplesA {input.aa_list} --samplesB {input.bb_list} --out ./{params.aa}_{params.bb}_{{}}.xpclr --chr {{}} "
+            "--rrate {params.rrate} --size {params.win} --step {params.step_} --maxsnps {params.maxsnps} --ld {params.ld}' ::: $CHROM_ARG "
+            "&& : > {params.aa}_{params.bb}_all.chr.xpclr && first=1 && for c in $CHROM_ARG; do "
+            "f={params.aa}_{params.bb}_$c.xpclr; if [ \"$first\" -eq 1 ]; then cat $f >> {params.aa}_{params.bb}_all.chr.xpclr; first=0; "
+            "else tail -n +2 $f >> {params.aa}_{params.bb}_all.chr.xpclr; fi; done"
+
+    rule:
+        name: f"select_xpclr_plot_{_g}"
+        input:
+            xpclr=gi["xpclr"]
+        output:
+            mh_pdf=f"{gi['xpclr_dir']}/{_a}_{_b}_all.chr.xpclr_manhattan.pdf",
+            mh_png=f"{gi['xpclr_dir']}/{_a}_{_b}_all.chr.xpclr_manhattan.png",
+            sm_pdf=f"{gi['xpclr_dir']}/{_a}_{_b}_all.chr.xpclr.smoothline.pdf",
+            sm_png=f"{gi['xpclr_dir']}/{_a}_{_b}_all.chr.xpclr.smoothline.png"
+        threads: CORES["select_xpclr_plot"]
+        benchmark: f"{OUT}/benchmarks/select_xpclr_plot_{_g}.tsv"
+        params:
+            outdir=gi["xpclr_dir"], name=f"{_a}_{_b}_all.chr.xpclr", opts=PLOT_OPTS
+        shell:
+            "\"$SOP_RSCRIPT\" {SCRIPT_DIR}/plot_xpclr_manhattan.r -i {input.xpclr} -F {FAI} -f {FAI_FILTER_CHR} "
+            "-n {params.name} --vline -o {params.outdir} {params.opts} "
+            "&& \"$SOP_RSCRIPT\" {SCRIPT_DIR}/plot_xpclr_smooth.r -i {input.xpclr} -F {FAI} -f {FAI_FILTER_CHR} "
+            "-n {params.name}.smoothline -o {params.outdir} {params.opts}"
+
+    rule:
+        name: f"select_candidate_{_g}"
+        input:
+            fst=gi["fst"], rod=gi["rod"], xpclr=gi["xpclr"]
+        output:
+            regs=f"{gi['cand_dir']}/{gi['prefix']}.candidate_regions_merge{MERGE_DIST}.bed",
+            genes=f"{gi['cand_dir']}/{gi['prefix']}.candidate_regions_merge{MERGE_DIST}_genes.tsv"
+        threads: CORES["select_candidate"]
+        benchmark: f"{OUT}/benchmarks/select_candidate_{_g}.tsv"
+        params:
+            outdir=gi["cand_dir"], prefix=gi["prefix"], dist=MERGE_DIST, metric=PI_METRIC, gff=GFF
+        shell:
+            "mkdir -p {params.outdir} && python3 {SCRIPT_DIR}/candidate_genes.py --prefix {params.prefix} "
+            "--fst {input.fst} --pi-table {input.rod} --xpclr {input.xpclr} --pi-metric {params.metric} "
+            "--outdir {params.outdir} --dist {params.dist} --gff {params.gff}"
+
+    if GS_ENABLED:
+        rule:
+            name: f"select_gs_{_g}"
+            input:
+                vcf=gi["vcf"], aa_list=gi["popa"], bb_list=gi["popb"]
+            output:
+                region_windows=f"{gi['gs_dir']}/{gi['prefix']}.region_windows.tsv",
+                gene_windows=f"{gi['gs_dir']}/{gi['prefix']}.gene_windows.tsv",
+                psr_regions=f"{gi['gs_dir']}/{gi['prefix']}.psr_regions.tsv",
+                psr_bed=f"{gi['gs_dir']}/{gi['prefix']}.psr_regions.bed",
+                psr_genes=f"{gi['gs_dir']}/{gi['prefix']}.psr_genes.tsv",
+                psg_genes=f"{gi['gs_dir']}/{gi['prefix']}.psg_genes.tsv",
+                summary=f"{gi['gs_dir']}/{gi['prefix']}.gs_summary.txt"
+            threads: CORES["select_gs"]
+            benchmark: f"{OUT}/benchmarks/select_gs_{_g}.tsv"
+            params:
+                outdir=gi["gs_dir"], prefix=gi["prefix"], aa=_a, bb=_b, fai=FAI, gff=GFF,
+                window=str(GS_CFG.get("window", 100000)), step_=str(GS_CFG.get("step", 10000)),
+                flank=str(GS_CFG.get("flank", 1000)), min_snp=str(GS_CFG.get("min_snp", 10)),
+                z=str(GS_CFG.get("z", 2)), trim_sd=str(GS_CFG.get("trim_sd", 2)),
+                tail_q=str(GS_CFG.get("pi_ratio_tail_q", 0.975)),
+                abs_=str(GS_CFG.get("pi_ratio_abs", -1)),
+                merge_gap=str(GS_CFG.get("merge_gap", 0)), threads_=str(GS_THREADS)
+            shell:
+                "mkdir -p {params.outdir} && python3 {SCRIPT_DIR}/gs_select.py --level both --vcf {input.vcf} "
+                "--pop-a {params.aa} --pop-a-list {input.aa_list} --pop-b {params.bb} --pop-b-list {input.bb_list} "
+                "--fai {params.fai} --gff {params.gff} --window {params.window} --step {params.step_} "
+                "--flank {params.flank} --min-snp {params.min_snp} --z {params.z} --trim-sd {params.trim_sd} "
+                "--pi-ratio-tail-q {params.tail_q} --pi-ratio-abs {params.abs_} --merge-gap {params.merge_gap} "
+                "--threads {params.threads_} --out-dir {params.outdir} --prefix {params.prefix}"
+
+
+# ---------------- 08.report ----------------
+rule run_params:
+    output:
+        f"{D08}/run_params.txt"
+    threads: CORES["run_params"]
+    benchmark: f"{OUT}/benchmarks/run_params.tsv"
+    shell:
+        RP_CMD
+
+
+rule report:
+    input:
+        FINAL, f"{D08}/run_params.txt"
+    output:
+        f"{D08}/report.md"
+    threads: CORES["report"]
+    benchmark: f"{OUT}/benchmarks/report.tsv"
+    shell:
+        "mkdir -p {D08} && ( echo \"# {P} SOP run report ($(date '+%Y-%m-%d %H:%M:%S'))\"; echo; "
+        "if [ -f {D01}/{P}.qc.vcf.gz ]; then echo \"- 01.qc 入口 VCF: 样本 $(bcftools query -l {D01}/{P}.qc.vcf.gz | wc -l)，位点 $(bcftools index -n {D01}/{P}.qc.vcf.gz)\"; fi; "
+        "if [ -f {D01}/{P}.qc.bim ]; then echo \"- 01.qc plink2 QC 位点: $(wc -l < {D01}/{P}.qc.bim)\"; fi; "
+        "if [ -f {D02}/{P}.pruned.bim ]; then echo \"- 02.prune LD 剪枝后位点: $(wc -l < {D02}/{P}.pruned.bim)\"; fi; "
+        "if [ -d {D07} ]; then echo \"- 07.select 受选择分析组: $(ls -d {D07}/*/ | xargs -n1 basename | paste -sd, -)\"; fi; "
+        "echo; echo \"## 参数\"; cat {D08}/run_params.txt; echo; echo \"## 产物清单\"; "
+        "find {OUT} -maxdepth 4 ! -path '*/_stale*' ! -path '*/00.data*' -type f | sort ) > {output}"

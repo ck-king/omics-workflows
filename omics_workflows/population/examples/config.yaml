@@ -1,0 +1,18 @@
+# population 模块项目配置模板：复制到项目目录后按实际路径填写。
+# 相对路径按本 YAML 所在目录解析；software/run/structure/selection/cores 未写时取模块 defaults.yaml。
+pop: null                          # 输出前缀；null 时取 input_vcf 文件名（去扩展名）
+input_vcf: /abs/path/to/input.vcf  # 输入 VCF（必填）
+fai: /abs/path/to/reference.fasta.fai   # 参考 FAI（必填）
+gff: /abs/path/to/reference.gff3        # 参考 GFF3（必填）
+fasta: /abs/path/to/reference.fasta     # 参考 FASTA（可选，仅软链展示）
+
+# 受选择分析的分组表（通用，不限于 all/ind/jap）
+# 每条: file=分组表路径; name=结果目录名(默认取文件名第一个'.'之前); aa=目标/对照方向; bb=野生/对照方向
+# 只有 2 个标签且省略 aa/bb 时，自动把含 wild 的标签作为 bb
+groups:
+  - file: /abs/path/to/group.txt
+    name: all
+    aa: Cultivated
+    bb: Wild
+
+structure_group: all   # 多个 group 时指定用于群体结构分析的那一个；默认第一个

@@ -1,6 +1,6 @@
 # omics-workflows
 
-omics-workflows 是可安装的生信分析流程框架，通过同一命令调用各分析模块。当前提供基因组组装模块；后续流程在包内注册，复用配置检查、来源记录和运行管理。样本数据、项目配置、CSUB 投递脚本、日志和结果保存在各项目中。
+omics-workflows 是可安装的生信分析流程框架，通过同一命令调用各分析模块。当前提供基因组组装（assembly）与群体分析（population）模块；后续流程在包内注册，复用配置检查、来源记录和运行管理。样本数据、项目配置、CSUB 投递脚本、日志和结果保存在各项目中。
 
 ## 安装与调用
 
@@ -36,7 +36,8 @@ omics-workflows/
 ├── omics_workflows/
 │   ├── cli.py                # 命令入口与流程注册
 │   ├── common/               # 通用运行能力和资源读取
-│   └── assembly/             # 组装规则、脚本、参数和示例
+│   ├── assembly/             # 组装规则、脚本、参数和示例
+│   └── population/           # 群体结构、LDdecay 与受选择规则、脚本和示例
 ├── env/environment.yaml      # 可选环境依赖参考
 ├── tests/
 └── docs/
@@ -45,6 +46,7 @@ omics-workflows/
 ## 文档
 
 - [快速开始](docs/quickstart.md)：安装后如何准备项目、调用和恢复。
-- [Assembly 手册](docs/workflows/assembly.md)：输入输出、步骤、工具和文件格式。
+- [Assembly 手册](docs/workflows/assembly.md)：组装输入输出、步骤、工具和文件格式。
+- [Population 手册](docs/workflows/population.md)：群体结构与受选择分析、配置和运行示例。
 - [环境管理](docs/environment.md)：分析软件环境的部署与验证。
 - [开发与维护](docs/development.md)：模块接入、构建、pylint 和验证。
