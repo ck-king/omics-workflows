@@ -13,7 +13,6 @@ import json
 import math
 import os
 import re
-import shlex
 import shutil
 import signal
 import subprocess
@@ -426,82 +425,55 @@ def write_plan_metadata(plan, repository, run_dir, stages, build_metadata):
             )
 
 
-EXECUTION_FIELDS = {
-    "executor",
-    "jobs",
-    "submit_cmd",
-    "cancel_cmd",
-    "cleanup_cmd",
-    "cores",
-    "mem_mb",
-}
+def validate_profile(profile=None):
+    """校验可选的Snakemake profile路径并返回绝对路径；未提供时返回None。
 
-
-def validate_execution(execution=None):
-    """校验plan中可选的execution执行器配置并返回规范化副本；缺省或None表示local。
-
-    executor支持local和cluster-generic。cluster-generic要求正整数jobs和非空submit_cmd，
-    可选cancel_cmd、cleanup_cmd、cores和mem_mb；local不接受额外的执行器专用字段。
+    profile可以是YAML文件，或包含config.yaml/profile.yaml的目录；执行器、并行作业数、
+    提交/取消/状态命令和集群预算等执行后端设置由profile承载，分析plan不保存集群配置。
     """
-    if execution is None:
-        execution = {}
-    check_fields(execution, EXECUTION_FIELDS, path="execution")
-    executor = execution.get("executor", "local")
-    check_value(executor, str, "execution.executor", choices=("local", "cluster-generic"))
-    if executor == "local":
-        extra = sorted(set(execution) - {"executor"})
-        if extra:
-            raise ConfigError(f"execution fields require executor=cluster-generic: {', '.join(extra)}")
-        return {"executor": "local"}
-    for required in ("jobs", "submit_cmd"):
-        if required not in execution:
-            raise ConfigError(f"execution missing required fields: {required}")
-    check_value(execution["jobs"], int, "execution.jobs", minimum=1)
-    check_value(execution["submit_cmd"], str, "execution.submit_cmd", min_length=1)
-    if not execution["submit_cmd"].strip():
-        raise ConfigError("execution.submit_cmd must not be blank")
-    result = {
-        "executor": "cluster-generic",
-        "jobs": execution["jobs"],
-        "submit_cmd": execution["submit_cmd"],
-    }
-    for key in ("cancel_cmd", "cleanup_cmd"):
-        if key in execution:
-            check_value(execution[key], str, f"execution.{key}", min_length=1)
-            if not execution[key].strip():
-                raise ConfigError(f"execution.{key} must not be blank")
-            result[key] = execution[key]
-    for key in ("cores", "mem_mb"):
-        if key in execution:
-            check_value(execution[key], int, f"execution.{key}", minimum=1)
-            result[key] = execution[key]
-    return result
+    if profile is None:
+        return None
+    path = Path(profile).resolve()
+    if path.is_dir():
+        if not (path / "profile.yaml").is_file() and not (path / "config.yaml").is_file():
+            raise ConfigError(f"Profile directory lacks profile.yaml/config.yaml: {path}")
+    elif path.is_file():
+        if path.suffix not in (".yaml", ".yml"):
+            raise ConfigError(f"Profile file must be a YAML file: {path}")
+    else:
+        raise ConfigError(f"Profile path does not exist: {path}")
+    return path
 
 
-def run_cleanup_command(command, env=None, timeout=30):
-    """失败或中断后执行可选清理命令；异常与超时不影响原始退出码传播。"""
+def read_profile_executor(profile):
+    """尽力读取profile中的executor键供状态记录；profile为None或解析失败时返回None。"""
+    if profile is None:
+        return None
+    import yaml
+
+    path = profile if profile.is_file() else profile / "profile.yaml"
+    if not path.is_file():
+        path = profile / "config.yaml"
     try:
-        subprocess.run(
-            shlex.split(command),
-            check=False,
-            timeout=timeout,
-            env=env,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-    except (OSError, ValueError, subprocess.SubprocessError):
-        pass
+        data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, yaml.YAMLError):
+        return None
+    if isinstance(data, dict) and isinstance(data.get("executor"), str):
+        return data["executor"]
+    return None
 
 
-def execute_workflow(plan, snakefile, target, prepare=None, dry_run=False):
+def execute_workflow(plan, snakefile, target, prepare=None, dry_run=False, profile=None):
     """根据运行计划启动Snakemake，并返回退出码。
 
     plan至少包含run_dir、sample_order、plan_id、target和CPU/内存budget；
-    可选plan["execution"]选择local（默认）或cluster-generic执行器；
+    可选profile为Snakemake profile（目录或YAML），承载执行器、jobs、提交/取消/状态命令等
+    执行后端设置；未提供时使用local executor与plan budget，命令与历史行为完全一致。
     prepare在取得运行锁后执行。记录计划与状态，将中断传给整个子进程组，失败不得记为完成。
     """
     snakemake = Path(sys.prefix) / "bin/snakemake"
-    execution = validate_execution(plan.get("execution"))
+    profile = validate_profile(profile)
+    profile_executor = read_profile_executor(profile)
     run_dir = Path(plan["run_dir"])
     run_dir.mkdir(parents=True, exist_ok=True)
     with (run_dir / ".launcher.lock").open("a", encoding="utf-8") as lock:
@@ -513,21 +485,18 @@ def execute_workflow(plan, snakefile, target, prepare=None, dry_run=False):
         if prepare:
             prepare()
         write_stable(run_dir / "config/plan.json", plan)
-        cores = execution.get("cores", plan["budget"]["cores"])
-        mem_mb = execution.get("mem_mb", plan["budget"]["mem_mb"])
-        if dry_run or execution["executor"] == "local":
-            executor_args = ["--executor", "local"]
+        cores = plan["budget"]["cores"]
+        mem_mb = plan["budget"]["mem_mb"]
+        budget_args = ["--cores", str(cores), "--resources", f"mem_mb={mem_mb}"]
+        if profile is None:
+            executor_args = ["--executor", "local", *budget_args]
+        elif dry_run:
+            # 命令行参数覆盖profile同名键：预演显式落回local，使DAG检查不依赖集群插件。
+            executor_args = ["--profile", str(profile), "--executor", "local", *budget_args]
         else:
-            executor_args = [
-                "--executor",
-                "cluster-generic",
-                "--jobs",
-                str(execution["jobs"]),
-                "--cluster-generic-submit-cmd",
-                execution["submit_cmd"],
-            ]
-            if execution.get("cancel_cmd"):
-                executor_args += ["--cluster-generic-cancel-cmd", execution["cancel_cmd"]]
+            # 不与--profile同传--executor/--cores/--resources，避免命令行静默覆盖
+            # profile定义的执行后端与集群预算。
+            executor_args = ["--profile", str(profile)]
         command = [
             str(snakemake),
             "--snakefile",
@@ -537,10 +506,6 @@ def execute_workflow(plan, snakefile, target, prepare=None, dry_run=False):
             "--configfile",
             str(run_dir / "config/plan.json"),
             *executor_args,
-            "--cores",
-            str(cores),
-            "--resources",
-            f"mem_mb={mem_mb}",
             "--rerun-incomplete",
             "--printshellcmds",
             target,
@@ -551,9 +516,10 @@ def execute_workflow(plan, snakefile, target, prepare=None, dry_run=False):
             "plan_id": plan["plan_id"],
             "samples": plan["sample_order"],
             "target": plan["target"],
-            "executor": "local" if dry_run else execution["executor"],
-            "planned_executor": execution["executor"],
-            "execution": execution,
+            "profile": str(profile) if profile else None,
+            "profile_executor": profile_executor,
+            "executor": "local" if dry_run or profile is None else (profile_executor or "local"),
+            "planned_executor": profile_executor or "local",
             "command": command,
             "started_utc": datetime.now(timezone.utc).isoformat(),
         }
@@ -624,8 +590,6 @@ def execute_workflow(plan, snakefile, target, prepare=None, dry_run=False):
             for signum, handler in handlers.items():
                 signal.signal(signum, handler)
             final_rc = locals().get("rc", 1)
-            if launched and not dry_run and final_rc != 0 and execution.get("cleanup_cmd"):
-                run_cleanup_command(execution["cleanup_cmd"], env=env)
             write_stable(
                 status_path,
                 {

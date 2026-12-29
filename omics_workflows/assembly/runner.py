@@ -841,6 +841,15 @@ def main(argv=None, prog=None):
         action="store_true",
         help="类型：布尔开关；默认关闭，无需赋值。仅检查配置、文件存在性和软件依赖，不创建运行目录；不做全量读段解析或校验。与--dry-run同时使用时本选项优先。",
     )
+    parser.add_argument(
+        "--profile",
+        type=Path,
+        help=(
+            "类型：目录或YAML文件路径；默认不设置。Snakemake profile，承载执行后端设置"
+            "（executor、jobs、提交/取消/状态命令、集群预算等）；不设置时使用local executor，"
+            "由--cores/--mem-mb提供预算。设置后除--dry-run外不再向Snakemake传执行器与预算参数。"
+        ),
+    )
     args = parser.parse_args(argv)
     if args.env_prefix:
         prefix = args.env_prefix.resolve()
@@ -873,6 +882,7 @@ def execute(args, parser, repository):
 
     try:
         plan = resolve_config(args.config, repository, args.run_dir, args.samples, args.cores, args.mem_mb)
+        workflow.validate_profile(args.profile)
 
         if args.target in ("chromosomes", "t2t") and not all(
             sample["settings"]["scaffolding"]["enabled"] for sample in plan["samples"].values()
@@ -904,7 +914,7 @@ def execute(args, parser, repository):
         f'PRECHECK PASS: samples={",".join(plan["sample_order"])} '
         f"cores={args.cores} mem_mb={args.mem_mb} "
         f'modes={",".join(plan["samples"][s]["settings"]["assembly"]["mode"] for s in plan["sample_order"])} '
-        "executor=local",
+        f"profile={args.profile or 'none'}",
         flush=True,
     )
     if args.check:
@@ -922,6 +932,7 @@ def execute(args, parser, repository):
             "assembly_" + args.target,
             prepare,
             args.dry_run,
+            args.profile,
         )
     except (ConfigError, OSError, ValueError) as error:
         parser.exit(2, f"RUN PREPARATION FAILED: {error}\n")

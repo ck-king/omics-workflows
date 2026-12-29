@@ -43,7 +43,7 @@ micromamba run -n analysis_env python -m pip install .
 
 使用项目保存实际解析的软件包清单、源码工具来源、数据库版本和验证记录，数据与部署产物均位于仓库外。软件环境建好后，按模块提供的预检和小型案例确认其可运行；环境检查通过与实际分析结果的质量验收分别记录。
 
-HPC 上默认由项目自己的 CSUB 作业申请资源，内部使用 Snakemake local executor；流程显式配置 `execution.executor: cluster-generic` 时，需要所选环境安装 `snakemake-executor-plugin-cluster-generic`，并由流程提供提交、取消和清理命令。环境部署和实质验证放在计算任务中。升级环境前确认当前任务不再依赖该版本；已有任务续跑宜沿用原环境及框架版本。
+HPC 上默认由项目自己的 CSUB 作业申请资源，内部使用 Snakemake local executor；流程通过 `--profile` 选择 `cluster-generic` 执行后端时，需要所选环境安装 `snakemake-executor-plugin-cluster-generic`，并由项目侧提供提交、取消与状态命令；中断后的残留作业清理由流程启动器负责。环境部署和实质验证放在计算任务中。升级环境前确认当前任务不再依赖该版本；已有任务续跑宜沿用原环境及框架版本。
 
 ## 新流程开发
 

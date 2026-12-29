@@ -1,6 +1,6 @@
 # 开发与维护
 
-框架代码、规则和模板随Python包发布；样本数据、项目配置、CSUB脚本、日志和结果由各项目保存。新增流程默认使用现有Snakemake local executor，集群资源由项目在外部申请；需要按规则独立提交集群作业的流程可在plan中显式选择`cluster-generic`执行器（见第2节）。
+框架代码、规则和模板随Python包发布；样本数据、项目配置、CSUB脚本、日志和结果由各项目保存。新增流程默认使用现有Snakemake local executor，集群资源由项目在外部申请；需要按规则独立提交集群作业的流程可通过`--profile`提供Snakemake profile选择`cluster-generic`等执行后端（见第2节）。
 
 ## 1. 接入前先确定分析接口
 
@@ -49,32 +49,32 @@ Python导入目录添加 `__init__.py`；规则和示例数据子目录作为包
 | `stage_sources(root, rule, entries)`                          | 记录规则、入口及其包内依赖的SHA-256                                  |
 | `write_plan_metadata(plan, root, run_dir, stages, builder)`   | 按步骤写JSON；builder接收sample、stage、tools、code并返回模块参数    |
 | `verify_cached_outputs(plan, rules)`                          | rules将编号目录映射到清单名及可选校验器；校验器接收清单路径和样本ID  |
-| `execute_workflow(plan, snakefile, target, prepare, dry_run)` | 加锁、执行prepare、写计划、按`plan["execution"]`选择执行器启动Snakemake、记录状态并返回退出码 |
-| `validate_execution(execution)` | 校验可选`execution`配置并返回规范化副本；缺省返回`{"executor":"local"}` |
+| `execute_workflow(plan, snakefile, target, prepare, dry_run, profile)` | 加锁、执行prepare、写计划、按可选profile承载的执行后端启动Snakemake、记录状态并返回退出码 |
+| `validate_profile(profile)` | 校验可选Snakemake profile路径（YAML文件或含config.yaml/profile.yaml的目录）并返回绝对路径 |
 
 参数检查直接写在模块的 `validate_config(config: dict) -> None` 函数中：检查通过返回None，非法配置抛ConfigError。公共函数 `check_fields` 可检查必填项和未知键，`check_value` 可检查实际类型、范围及可选值；也可以使用普通Python条件语句编写专用检查。类型注解本身不执行校验。默认值继续保存在defaults.yaml，模块在读取并检查用户配置后合并默认值。
 
 `execute_workflow` 必需的plan字段：`run_dir`、`sample_order`、`plan_id`、`target`、`budget.cores`、`budget.mem_mb`。规则通常还使用 `samples`、`tools`；建议同时记录 `layout_version`、配置来源、框架版本和代码指纹。`plan_id` 在计划填充完成后计算。
 
-### 可选执行器配置（`plan["execution"]`）
+### 可选执行后端（Snakemake profile）
 
-`plan` 可包含可选字段 `execution`；缺省或 `{"executor": "local"}` 时命令和行为与原有 local executor完全一致。需要每条 rule 独立投递集群作业时：
+执行后端设置（执行器、并发作业数、提交/取消/状态命令、集群预算）由可选的Snakemake profile承载，经`execute_workflow(..., profile=...)`及各流程的`--profile`透传；分析plan与配置不保存集群配置，`plan_id`不受集群环境差异影响。未提供profile时命令与行为与原有local executor完全一致。需要每条rule独立投递集群作业时，在项目侧准备profile（YAML键与Snakemake命令行同名，连字符形式）：
 
 ```yaml
-execution:
-  executor: cluster-generic      # 必填；local 或 cluster-generic
-  jobs: 99                       # cluster-generic 必填；正整数，同时提交/运行的集群作业上限
-  submit_cmd: "/abs/path/submit-wrapper --outdir /abs/run"  # 必填；非空；Snakemake会在末尾追加jobscript路径
-  cancel_cmd: "/abs/path/cancel"  # 可选；可执行文件路径；Snakemake插件按“命令 + jobid”调用
-  cleanup_cmd: "/abs/path/cleanup"  # 可选；失败或中断时由公共层执行（shlex.split后直接执行，30秒超时）
-  cores: 16                      # 可选；cluster-generic的--cores预算，默认取budget.cores
-  mem_mb: 64000                  # 可选；--resources mem_mb值，默认取budget.mem_mb
+executor: cluster-generic            # Snakemake执行器
+jobs: 99                             # 同时提交/运行的集群作业上限
+cluster-generic-submit-cmd: "/abs/submit-wrapper --outdir /abs/run"  # 插件以shell形式在末尾追加jobscript路径
+cluster-generic-cancel-cmd: "/abs/cancel"   # 可执行文件路径；插件按“命令 + jobid列表”exec调用（默认每次20个、2秒超时）
+cluster-generic-status-cmd: "/abs/status"   # 可选；stdout须单行running/success/failed且退出码0
+cores: 512                           # 可选；集群并发申请核数上限（集群预算）
+resources: ["mem_mb=64000"]          # 可选；集群侧Snakemake资源预算
 ```
 
+- 命令行参数覆盖profile同名键：因此提供profile时公共层不再同传`--executor/--cores/--resources`，避免命令行静默覆盖profile定义的执行后端与集群预算；`--dry-run`例外，显式追加`--executor local`与plan budget落回local，使DAG预演不依赖集群插件。
 - `cluster-generic` 需要所选 Python 环境单独安装 `snakemake-executor-plugin-cluster-generic`；框架默认依赖不包含该插件。
-- 提交/取消命令的占位符（如 `{threads}`、`{resources.mem_mb}`）与插件语义一致，公共层不对其做额外替换。
-- `--dry-run` 始终用 `local` executor 做 DAG 预演，不要求集群插件可提交；`run_status.json`/`dryrun_status.json` 记录实际命令、`executor`、`planned_executor`与规范化后的 `execution` 配置。
-- 失败或收到中断信号时，若配置了 `cleanup_cmd` 会在子进程启动后执行清理，再写回 FAILED 状态；退出码保持原值。公共层不硬编码特定调度器的取消命令。
+- cancel命令须支持一次接收多个jobid；status命令由插件以shell形式按 `"<cmd> '<jobid>'"` 调用，输出协议以插件源码为准（单行`running|success|failed`）。
+- 失败或中断后的集群残留作业清理由流程启动器（项目侧控制器脚本）负责；公共层不硬编码任何调度器的取消/清理命令。
+- `run_status.json`/`dryrun_status.json` 记录实际命令、`profile`路径、`profile_executor`（尽力读取profile的executor键）、`executor`（本次实际执行器）与`planned_executor`。
 
 STAGES的键是参数文件中的步骤名，如stats；`rule`和`entries`是相对包根目录的路径；`tools`是该步骤使用的软件集合，空集合表示无外部工具，None表示记录全部工具。它与输出目录编号是不同概念，例如stats对应 `01_stats`。
 

@@ -177,17 +177,19 @@ class WorkflowTests(unittest.TestCase):
         with self.assertRaisesRegex(workflow.ConfigError, "another sample"):
             workflow.verify_cached_outputs(plan, {"01_matrix": ("matrix.json", validator)})
 
-    def plan(self, execution=None):
-        plan = {
+    def plan(self):
+        return {
             "run_dir": str(self.root / "run"),
             "sample_order": ["A"],
             "plan_id": "example",
             "target": "counts",
             "budget": {"cores": 2, "mem_mb": 4096},
         }
-        if execution is not None:
-            plan["execution"] = execution
-        return plan
+
+    def profile(self, text):
+        path = self.root / "cluster_profile.yaml"
+        path.write_text(text, encoding="utf-8")
+        return path
 
     def test_executor_accepts_another_workflow_target_and_records_planning(self):
         process = Mock(pid=12345)
@@ -256,159 +258,77 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(command[command.index("--executor") + 1], "local")
         self.assertEqual(command[command.index("--cores") + 1], "2")
         self.assertIn("mem_mb=4096", command)
+        self.assertNotIn("--profile", command)
         status = json.loads((self.root / "run/run_status.json").read_text(encoding="utf-8"))
         self.assertEqual(status["executor"], "local")
         self.assertEqual(status["planned_executor"], "local")
-        self.assertEqual(status["execution"], {"executor": "local"})
+        self.assertIsNone(status["profile"])
+        self.assertIsNone(status["profile_executor"])
 
-    def test_cluster_generic_execution_builds_submission_command_and_records_status(self):
+    def test_profile_execution_passes_profile_without_overriding_flags(self):
         process = Mock(pid=12345)
         process.wait.return_value = 0
-        execution = {
-            "executor": "cluster-generic",
-            "jobs": 12,
-            "submit_cmd": "submit-tool --queue c01",
-            "cancel_cmd": "/abs/cancel.py",
-            "cleanup_cmd": "/abs/cleanup.sh --all",
-            "cores": 8,
-            "mem_mb": 8192,
-        }
+        path = self.profile(
+            "executor: cluster-generic\n"
+            "jobs: 99\n"
+            "cluster-generic-submit-cmd: /abs/submit --outdir /abs/run\n"
+            "cluster-generic-cancel-cmd: /abs/cancel\n"
+            "cluster-generic-status-cmd: /abs/status\n"
+        )
         with patch.object(workflow.subprocess, "Popen", return_value=process) as launch:
-            code = workflow.execute_workflow(
-                self.plan(execution), self.root / "Snakefile", "counts"
-            )
+            code = workflow.execute_workflow(self.plan(), self.root / "Snakefile", "counts", profile=path)
         self.assertEqual(code, 0)
         command = launch.call_args.args[0]
-        self.assertEqual(command[command.index("--executor") + 1], "cluster-generic")
-        self.assertEqual(command[command.index("--jobs") + 1], "12")
-        self.assertEqual(
-            command[command.index("--cluster-generic-submit-cmd") + 1], "submit-tool --queue c01"
-        )
-        self.assertEqual(
-            command[command.index("--cluster-generic-cancel-cmd") + 1], "/abs/cancel.py"
-        )
-        self.assertEqual(command[command.index("--cores") + 1], "8")
-        self.assertIn("mem_mb=8192", command)
+        self.assertEqual(command[command.index("--profile") + 1], str(path))
+        for flag in ("--executor", "--cores", "--resources"):
+            self.assertNotIn(flag, command)
         status = json.loads((self.root / "run/run_status.json").read_text(encoding="utf-8"))
         self.assertEqual(status["executor"], "cluster-generic")
         self.assertEqual(status["planned_executor"], "cluster-generic")
-        self.assertEqual(status["execution"], execution)
+        self.assertEqual(status["profile"], str(path))
 
-    def test_dry_run_uses_local_executor_for_cluster_plan(self):
+    def test_profile_directory_and_missing_executor_key_are_accepted(self):
         process = Mock(pid=12345)
         process.wait.return_value = 0
-        execution = {
-            "executor": "cluster-generic",
-            "jobs": 4,
-            "submit_cmd": "submit-tool",
-        }
+        folder = self.root / "profile_dir"
+        folder.mkdir()
+        (folder / "config.yaml").write_text("jobs: 4\n", encoding="utf-8")
+        with patch.object(workflow.subprocess, "Popen", return_value=process) as launch:
+            code = workflow.execute_workflow(self.plan(), self.root / "Snakefile", "counts", profile=folder)
+        self.assertEqual(code, 0)
+        command = launch.call_args.args[0]
+        self.assertEqual(command[command.index("--profile") + 1], str(folder))
+        status = json.loads((self.root / "run/run_status.json").read_text(encoding="utf-8"))
+        self.assertIsNone(status["profile_executor"])
+        self.assertEqual(status["planned_executor"], "local")
+
+    def test_dry_run_with_profile_forces_local_executor(self):
+        process = Mock(pid=12345)
+        process.wait.return_value = 0
+        path = self.profile("executor: cluster-generic\njobs: 4\n")
         with patch.object(workflow.subprocess, "Popen", return_value=process) as launch:
             code = workflow.execute_workflow(
-                self.plan(execution), self.root / "Snakefile", "counts", dry_run=True
+                self.plan(), self.root / "Snakefile", "counts", dry_run=True, profile=path
             )
         self.assertEqual(code, 0)
         command = launch.call_args.args[0]
         self.assertIn("--dry-run", command)
+        self.assertIn("--profile", command)
         self.assertEqual(command[command.index("--executor") + 1], "local")
-        self.assertNotIn("cluster-generic", command)
+        self.assertEqual(command[command.index("--cores") + 1], "2")
         status = json.loads((self.root / "run/dryrun_status.json").read_text(encoding="utf-8"))
         self.assertEqual(status["status"], "PLANNED")
         self.assertEqual(status["executor"], "local")
         self.assertEqual(status["planned_executor"], "cluster-generic")
 
-    def test_execution_configuration_validation_rejects_invalid_settings(self):
-        invalid = (
-            {"executor": "slurm"},
-            {"executor": "cluster-generic", "jobs": 1},
-            {"executor": "cluster-generic", "submit_cmd": "submit-tool"},
-            {"executor": "cluster-generic", "jobs": 0, "submit_cmd": "submit-tool"},
-            {"executor": "cluster-generic", "jobs": 1, "submit_cmd": "  "},
-            {"executor": "cluster-generic", "jobs": 1, "submit_cmd": "submit-tool", "unknown": 1},
-            {"executor": "cluster-generic", "jobs": 1, "submit_cmd": "submit-tool", "cancel_cmd": ""},
-            {"executor": "cluster-generic", "jobs": 1, "submit_cmd": "submit-tool", "cores": 0},
-            {"executor": "local", "submit_cmd": "submit-tool"},
-        )
-        for execution in invalid:
-            with self.subTest(execution=execution), patch.object(
-                workflow.subprocess, "Popen"
-            ) as launch:
+    def test_profile_path_validation_rejects_missing_or_invalid_profiles(self):
+        folder = self.root / "empty_profile_dir"
+        folder.mkdir()
+        text = self.root / "profile.txt"
+        text.write_text("jobs: 1\n", encoding="utf-8")
+        for bad in (self.root / "missing.yaml", folder, text):
+            with self.subTest(profile=bad), patch.object(workflow.subprocess, "Popen") as launch:
                 with self.assertRaises(workflow.ConfigError):
-                    workflow.execute_workflow(
-                        self.plan(execution), self.root / "Snakefile", "counts"
-                    )
+                    workflow.execute_workflow(self.plan(), self.root / "Snakefile", "counts", profile=bad)
                 launch.assert_not_called()
-        self.assertEqual(workflow.validate_execution(None), {"executor": "local"})
-        self.assertEqual(workflow.validate_execution({}), {"executor": "local"})
-
-    def test_cleanup_command_runs_on_failure_but_not_on_success(self):
-        execution = {
-            "executor": "cluster-generic",
-            "jobs": 2,
-            "submit_cmd": "submit-tool",
-            "cleanup_cmd": "/abs/cleanup.sh --all",
-        }
-        process = Mock(pid=12345)
-        process.wait.return_value = 7
-        with (
-            patch.object(workflow.subprocess, "Popen", return_value=process),
-            patch.object(workflow.subprocess, "run") as run,
-        ):
-            self.assertEqual(
-                workflow.execute_workflow(self.plan(execution), self.root / "Snakefile", "counts"), 7
-            )
-        run.assert_called_once()
-        self.assertEqual(run.call_args.args[0], ["/abs/cleanup.sh", "--all"])
-        self.assertEqual(run.call_args.kwargs["timeout"], 30)
-
-        process.wait.return_value = 0
-        with (
-            patch.object(workflow.subprocess, "Popen", return_value=process),
-            patch.object(workflow.subprocess, "run") as run,
-        ):
-            workflow.execute_workflow(self.plan(execution), self.root / "Snakefile", "counts")
-        run.assert_not_called()
-
-    def test_interrupted_cluster_run_invokes_cleanup(self):
-        execution = {
-            "executor": "cluster-generic",
-            "jobs": 2,
-            "submit_cmd": "submit-tool",
-            "cleanup_cmd": "/abs/cleanup.sh",
-        }
-        process = Mock(pid=12345)
-        handlers = {}
-
-        def install(signum, handler):
-            previous = handlers.get(signum)
-            handlers[signum] = handler
-            return previous
-
-        def wait(timeout):
-            self.assertEqual(timeout, 1)
-            handlers[signal.SIGTERM](signal.SIGTERM, None)
-            return 0
-
-        process.wait.side_effect = wait
-        with (
-            patch.object(workflow.subprocess, "Popen", return_value=process),
-            patch.object(workflow.subprocess, "run") as run,
-            patch.object(workflow.signal, "signal", side_effect=install),
-            patch.object(workflow.os, "killpg"),
-        ):
-            code = workflow.execute_workflow(self.plan(execution), self.root / "Snakefile", "counts")
-        self.assertEqual(code, 128 + signal.SIGTERM)
-        run.assert_called_once_with(
-            ["/abs/cleanup.sh"],
-            check=False,
-            timeout=30,
-            env=workflow.os.environ | {
-                "OMP_NUM_THREADS": "1",
-                "OPENBLAS_NUM_THREADS": "1",
-                "MKL_NUM_THREADS": "1",
-                "NUMEXPR_NUM_THREADS": "1",
-                "PYTHONNOUSERSITE": "1",
-                "PYTHONDONTWRITEBYTECODE": "1",
-            },
-            stdout=workflow.subprocess.DEVNULL,
-            stderr=workflow.subprocess.DEVNULL,
-        )
+        self.assertIsNone(workflow.validate_profile(None))
