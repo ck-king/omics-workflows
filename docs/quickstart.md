@@ -59,7 +59,7 @@ omics-workflows assembly \
 
 ## 4. 执行和恢复
 
-在普通服务器上，去掉检查开关即可运行同一命令。在 HPC 上，由项目 `jobs/` 中的脚本申请单节点资源，一次提交完整任务，再调用同一接口。各规则由 Snakemake local executor 执行。本站的实质计算和合成数据生成均在计算节点执行。
+在普通服务器上，去掉检查开关即可运行同一命令。在 HPC 上，由项目 `jobs/` 中的脚本申请单节点资源，一次提交完整任务，再调用同一接口。默认情况下各规则由 Snakemake local executor 执行；流程也可在plan中显式配置 `execution.executor: cluster-generic` 以按rule提交集群作业（需要环境安装 `snakemake-executor-plugin-cluster-generic`，见[开发与维护](development.md)）。本站的实质计算和合成数据生成均在计算节点执行。
 
 `--cores`、`--mem-mb` 应与实际可用资源一致，内部调度按这两个预算分配资源。在 HPC 上仍需由外层任务申请资源；各步骤声明的用量是估算值，实际峰值可能超限。
 

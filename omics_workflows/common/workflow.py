@@ -13,6 +13,7 @@ import json
 import math
 import os
 import re
+import shlex
 import shutil
 import signal
 import subprocess
@@ -425,13 +426,82 @@ def write_plan_metadata(plan, repository, run_dir, stages, build_metadata):
             )
 
 
+EXECUTION_FIELDS = {
+    "executor",
+    "jobs",
+    "submit_cmd",
+    "cancel_cmd",
+    "cleanup_cmd",
+    "cores",
+    "mem_mb",
+}
+
+
+def validate_execution(execution=None):
+    """校验plan中可选的execution执行器配置并返回规范化副本；缺省或None表示local。
+
+    executor支持local和cluster-generic。cluster-generic要求正整数jobs和非空submit_cmd，
+    可选cancel_cmd、cleanup_cmd、cores和mem_mb；local不接受额外的执行器专用字段。
+    """
+    if execution is None:
+        execution = {}
+    check_fields(execution, EXECUTION_FIELDS, path="execution")
+    executor = execution.get("executor", "local")
+    check_value(executor, str, "execution.executor", choices=("local", "cluster-generic"))
+    if executor == "local":
+        extra = sorted(set(execution) - {"executor"})
+        if extra:
+            raise ConfigError(f"execution fields require executor=cluster-generic: {', '.join(extra)}")
+        return {"executor": "local"}
+    for required in ("jobs", "submit_cmd"):
+        if required not in execution:
+            raise ConfigError(f"execution missing required fields: {required}")
+    check_value(execution["jobs"], int, "execution.jobs", minimum=1)
+    check_value(execution["submit_cmd"], str, "execution.submit_cmd", min_length=1)
+    if not execution["submit_cmd"].strip():
+        raise ConfigError("execution.submit_cmd must not be blank")
+    result = {
+        "executor": "cluster-generic",
+        "jobs": execution["jobs"],
+        "submit_cmd": execution["submit_cmd"],
+    }
+    for key in ("cancel_cmd", "cleanup_cmd"):
+        if key in execution:
+            check_value(execution[key], str, f"execution.{key}", min_length=1)
+            if not execution[key].strip():
+                raise ConfigError(f"execution.{key} must not be blank")
+            result[key] = execution[key]
+    for key in ("cores", "mem_mb"):
+        if key in execution:
+            check_value(execution[key], int, f"execution.{key}", minimum=1)
+            result[key] = execution[key]
+    return result
+
+
+def run_cleanup_command(command, env=None, timeout=30):
+    """失败或中断后执行可选清理命令；异常与超时不影响原始退出码传播。"""
+    try:
+        subprocess.run(
+            shlex.split(command),
+            check=False,
+            timeout=timeout,
+            env=env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
+
+
 def execute_workflow(plan, snakefile, target, prepare=None, dry_run=False):
-    """根据运行计划启动本地Snakemake，并返回退出码。
+    """根据运行计划启动Snakemake，并返回退出码。
 
     plan至少包含run_dir、sample_order、plan_id、target和CPU/内存budget；
+    可选plan["execution"]选择local（默认）或cluster-generic执行器；
     prepare在取得运行锁后执行。记录计划与状态，将中断传给整个子进程组，失败不得记为完成。
     """
     snakemake = Path(sys.prefix) / "bin/snakemake"
+    execution = validate_execution(plan.get("execution"))
     run_dir = Path(plan["run_dir"])
     run_dir.mkdir(parents=True, exist_ok=True)
     with (run_dir / ".launcher.lock").open("a", encoding="utf-8") as lock:
@@ -443,6 +513,21 @@ def execute_workflow(plan, snakefile, target, prepare=None, dry_run=False):
         if prepare:
             prepare()
         write_stable(run_dir / "config/plan.json", plan)
+        cores = execution.get("cores", plan["budget"]["cores"])
+        mem_mb = execution.get("mem_mb", plan["budget"]["mem_mb"])
+        if dry_run or execution["executor"] == "local":
+            executor_args = ["--executor", "local"]
+        else:
+            executor_args = [
+                "--executor",
+                "cluster-generic",
+                "--jobs",
+                str(execution["jobs"]),
+                "--cluster-generic-submit-cmd",
+                execution["submit_cmd"],
+            ]
+            if execution.get("cancel_cmd"):
+                executor_args += ["--cluster-generic-cancel-cmd", execution["cancel_cmd"]]
         command = [
             str(snakemake),
             "--snakefile",
@@ -451,12 +536,11 @@ def execute_workflow(plan, snakefile, target, prepare=None, dry_run=False):
             str(run_dir),
             "--configfile",
             str(run_dir / "config/plan.json"),
-            "--executor",
-            "local",
+            *executor_args,
             "--cores",
-            str(plan["budget"]["cores"]),
+            str(cores),
             "--resources",
-            f'mem_mb={plan["budget"]["mem_mb"]}',
+            f"mem_mb={mem_mb}",
             "--rerun-incomplete",
             "--printshellcmds",
             target,
@@ -467,7 +551,9 @@ def execute_workflow(plan, snakefile, target, prepare=None, dry_run=False):
             "plan_id": plan["plan_id"],
             "samples": plan["sample_order"],
             "target": plan["target"],
-            "executor": "local",
+            "executor": "local" if dry_run else execution["executor"],
+            "planned_executor": execution["executor"],
+            "execution": execution,
             "command": command,
             "started_utc": datetime.now(timezone.utc).isoformat(),
         }
@@ -483,10 +569,12 @@ def execute_workflow(plan, snakefile, target, prepare=None, dry_run=False):
             PYTHONDONTWRITEBYTECODE="1",
         )
         handlers, interrupted = {}, []
+        launched = False
         try:
             # Explicit process cleanup below owns the pipe/signal lifetime.
             # pylint: disable-next=consider-using-with
             process = subprocess.Popen(command, env=env, start_new_session=True)
+            launched = True
 
             def forward_signal(signum, _frame):
                 """记录收到的中断信号并转发到分析进程组；子进程已退出时忽略查找失败。"""
@@ -535,13 +623,16 @@ def execute_workflow(plan, snakefile, target, prepare=None, dry_run=False):
         finally:
             for signum, handler in handlers.items():
                 signal.signal(signum, handler)
+            final_rc = locals().get("rc", 1)
+            if launched and not dry_run and final_rc != 0 and execution.get("cleanup_cmd"):
+                run_cleanup_command(execution["cleanup_cmd"], env=env)
             write_stable(
                 status_path,
                 {
                     **status,
-                    "exit_code": locals().get("rc", 1),
+                    "exit_code": final_rc,
                     "status": (
-                        ("PLANNED" if dry_run else "COMPLETED") if locals().get("rc", 1) == 0 else "FAILED"
+                        ("PLANNED" if dry_run else "COMPLETED") if final_rc == 0 else "FAILED"
                     ),
                     "finished_utc": datetime.now(timezone.utc).isoformat(),
                 },
