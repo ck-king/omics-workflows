@@ -500,9 +500,11 @@ rule admixture_plot:
         "--q-prefix {P}.admix --prefix {P}.admix_ -o {D05} {params.color_args}"
 
 rule tree_admix_plot:
+    # qs 必须声明：plot_tree_admix.R 直接读 .Q，cluster 并发下不声明会先于 admixture_run 投递
     input:
         tree=f"{D04}/p_dis_all.nwk", eigenvec=f"{D03}/{P}.pca.eigenvec",
-        group=TA_GROUP_FILE, admix_fam=f"{D05}/{P}.admix.fam"
+        group=TA_GROUP_FILE, admix_fam=f"{D05}/{P}.admix.fam",
+        qs=[f"{D05}/{P}.admix.{k}.Q" for k in range(KMIN, KMAX + 1)]
     output:
         pdf=f"{D05}/{P}.tree_admix.pdf", png=f"{D05}/{P}.tree_admix.png"
     threads: CORES["tree_admix_plot"]
